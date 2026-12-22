@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Entry-point class that provides a launcher screen (with Start Game, PGN upload/clear, and Exit)
- * and transitions into the full chess board screen with replay, PGN export, full-screen toggle, and Exit to Launcher.
+ * Entry-point class that provides a launcher screen (Start Game, PGN upload/clear, Exit)
+ * and transitions into the chess board screen with replay, PGN export, and full-screen support.
  *
  * @author Stanley Weng
  * Date: Dec 21 2026
@@ -25,21 +25,19 @@ public class Main {
     private static final Dimension DEFAULT_WINDOW_SIZE = new Dimension(1100, 760);
     private static final Dimension MIN_WINDOW_SIZE = new Dimension(640, 480);
 
-    /**
-     * Launches the chess application window on the Swing Event Dispatch Thread.
-     *
-     * @param args command-line arguments (not used)
-     */
     @SuppressWarnings("unused")
     public static void main(String[] args) {
+        // Swing components are not thread-safe, so build and show the UI on the Event Dispatch Thread.
         SwingUtilities.invokeLater(() -> {
             JFrame frame = new JFrame("FIDE Chess App");
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setMinimumSize(MIN_WINDOW_SIZE);
 
+            // CardLayout swaps between the launcher and game panels inside one window.
             CardLayout cardLayout = new CardLayout();
             JPanel rootPanel = new JPanel(cardLayout);
 
+            // Shared status label passed into ChessPanel so turn, check, and FIDE score stay visible at the top.
             JLabel statusLabel = new JLabel("White to move | Score (W-B): 0 - 0", SwingConstants.CENTER);
             statusLabel.setFont(new Font("SansSerif", Font.BOLD, 16));
             statusLabel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
@@ -52,6 +50,7 @@ public class Main {
             JButton launcherFullScreenButton = new JButton("Full Screen");
             launcherFullScreenButton.setToolTipText("Toggle Full Screen (F11)");
 
+            // One controller manages both buttons so their labels stay synced across screens.
             FullScreenController fullScreen = new FullScreenController(
                 frame,
                 fullScreenButton,
@@ -59,8 +58,11 @@ public class Main {
             );
             fullScreenButton.addActionListener(e -> fullScreen.toggleFullScreen());
 
+            // Atomic wrappers allow lambdas below to update PGN state without needing mutable fields.
             AtomicBoolean pgnLoaded = new AtomicBoolean(false);
             AtomicReference<String> loadedPgnFileName = new AtomicReference<>("");
+
+            // Shows the user whether a PGN is loaded and how many half-moves are in it.
             JLabel uploadedFileLabel = new JLabel(DEFAULT_PGN_LABEL);
             uploadedFileLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
             uploadedFileLabel.setFont(new Font("SansSerif", Font.ITALIC, 12));
@@ -72,6 +74,7 @@ public class Main {
             clearPgnButton.setMaximumSize(new Dimension(240, 34));
             clearPgnButton.setEnabled(false);
 
+            // Refresh the launcher text whenever a PGN is loaded, cleared, or exited back to the menu.
             Runnable refreshLoadedPgnLabel = () -> {
                 if (pgnLoaded.get()) {
                     String name = loadedPgnFileName.get();
@@ -95,6 +98,7 @@ public class Main {
                 boardPanel.resetGame();
             });
 
+            // Sync launcher PGN state if the user starts a new game from inside ChessPanel.
             boardPanel.setOnNewGame(() -> {
                 clearLoadedPgnState.run();
                 boardPanel.resetGame();
@@ -130,12 +134,14 @@ public class Main {
                 launcherFullScreenButton
             );
 
+            // Add both screens to the card deck, starting on the launcher.
             rootPanel.add(launcherScreen, CARD_LAUNCHER);
             rootPanel.add(gameScreen, CARD_GAME);
             cardLayout.show(rootPanel, CARD_LAUNCHER);
 
             installShortcuts(frame, fullScreen);
 
+            // Start maximized so the board has plenty of breathing room, while keeping default size ready for restore.
             frame.setContentPane(rootPanel);
             frame.setSize(DEFAULT_WINDOW_SIZE);
             frame.setLocationRelativeTo(null);
@@ -145,7 +151,8 @@ public class Main {
     }
 
     /**
-     * Builds the launcher screen with buttons to start a game, upload/clear a PGN file, toggle full screen, or exit.
+     * Builds the launcher screen with buttons to start a game, upload/clear a PGN file,
+     * toggle full screen, or exit.
      */
     @SuppressWarnings("unused")
     private static JPanel createLauncherScreen(
@@ -161,9 +168,11 @@ public class Main {
             Runnable refreshLoadedPgnLabel,
             JButton toggleScreenButton) {
 
+        // GridBagLayout with no constraints centers the inner card both horizontally and vertically.
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBackground(new Color(36, 38, 42));
 
+        // BoxLayout stacks the title, status label, and buttons neatly in a single column.
         JPanel card = new JPanel();
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
         card.setBackground(new Color(48, 52, 58));
@@ -187,6 +196,7 @@ public class Main {
         startGameButton.setFont(new Font("SansSerif", Font.BOLD, 16));
         startGameButton.setMaximumSize(new Dimension(240, 44));
         startGameButton.addActionListener(e -> {
+            // Only reset to the opening position if no PGN is currently loaded.
             if (!pgnLoaded.get()) {
                 boardPanel.resetGame();
             }
@@ -211,6 +221,7 @@ public class Main {
                     refreshLoadedPgnLabel.run();
                     cardLayout.show(rootPanel, CARD_GAME);
 
+                    // Let the user know if a malformed or unsupported SAN move stopped parsing early.
                     if (loadResult.stoppedEarly()) {
                         JOptionPane.showMessageDialog(
                             frame,
@@ -242,11 +253,13 @@ public class Main {
         exitLauncherButton.setFont(new Font("SansSerif", Font.PLAIN, 13));
         exitLauncherButton.setMaximumSize(new Dimension(240, 34));
         exitLauncherButton.addActionListener(e -> {
+            // Release exclusive full screen cleanly before disposing the frame so the OS display isn't stuck.
             fullScreen.exitExclusiveIfNeeded();
             frame.dispose();
             System.exit(0);
         });
 
+        // Vertical struts give even spacing between elements inside BoxLayout.
         card.add(titleLabel);
         card.add(Box.createVerticalStrut(8));
         card.add(subtitleLabel);
@@ -281,6 +294,7 @@ public class Main {
 
         JPanel gameScreen = new JPanel(new BorderLayout());
 
+        // New Game clears any loaded PGN badge because the user is starting fresh from move 0.
         JButton newGameButton = new JButton("New Game");
         newGameButton.addActionListener(e -> {
             clearLoadedPgnState.run();
@@ -290,6 +304,7 @@ public class Main {
         JButton proposeDrawButton = new JButton("Propose Draw");
         proposeDrawButton.addActionListener(e -> boardPanel.proposeDraw());
 
+        // Exit goes back to the launcher without wiping the game in progress.
         JButton exitButton = new JButton("Exit");
         exitButton.setToolTipText("Return to the launcher screen");
         exitButton.addActionListener(e -> returnToLauncher.run());
@@ -308,6 +323,7 @@ public class Main {
 
     /**
      * Registers F11 to toggle full screen and Escape to exit full screen when active.
+     * Uses WHEN_IN_FOCUSED_WINDOW so shortcuts work regardless of which child component has focus.
      */
     @SuppressWarnings("unused")
     private static void installShortcuts(JFrame frame, FullScreenController fullScreen) {
@@ -323,6 +339,7 @@ public class Main {
             }
         });
 
+        // Escape only exits full screen so it doesn't interfere with normal UI behavior otherwise.
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "exitFullScreen");
         actionMap.put("exitFullScreen", new AbstractAction() {
             @Override
@@ -343,7 +360,7 @@ public class Main {
         private final JFrame frame;
         private final JButton[] toggleButtons;
         private boolean fullScreen = false;
-        private boolean transitioning = false;
+        private boolean transitioning = false; // Guards against re-entrant toggles mid-transition.
         private GraphicsDevice exclusiveDevice;
         private Rectangle previousBounds;
         private int previousExtendedState;
@@ -379,6 +396,7 @@ public class Main {
             }
         }
 
+        // Calculates a centered windowed size when exiting full screen if the app started maximized.
         private Rectangle computeFallbackWindowBounds(GraphicsConfiguration gc) {
             Rectangle screen = (gc != null)
                 ? gc.getBounds()
@@ -397,6 +415,7 @@ public class Main {
             transitioning = true;
 
             try {
+                // Use the display the frame is currently on so multi-monitor setups behave naturally.
                 GraphicsConfiguration gc = frame.getGraphicsConfiguration();
                 GraphicsDevice device = (gc != null)
                     ? gc.getDevice()
@@ -415,11 +434,13 @@ public class Main {
                     fullScreen = true;
                     syncButtonLabels();
 
+                    // Temporarily clear min size so window managers don't constrain full-screen sizing.
                     if (device != null && device.isFullScreenSupported()) {
                         frame.setMinimumSize(new Dimension(0, 0));
                         exclusiveDevice = device;
                         device.setFullScreenWindow(frame);
                     } else {
+                        // Fallback: Swing requires dispose() before changing setUndecorated().
                         Rectangle screenBounds = (gc != null)
                             ? gc.getBounds()
                             : new Rectangle(Toolkit.getDefaultToolkit().getScreenSize());
@@ -441,20 +462,18 @@ public class Main {
                         exclusiveDevice.setFullScreenWindow(null);
                         exclusiveDevice = null;
                     } else if (frame.isUndecorated()) {
+                        // Dispose first so we can restore normal title bar / window borders.
                         frame.dispose();
                         frame.setUndecorated(false);
                     }
 
-                    if (previousMinSize != null) {
-                        frame.setMinimumSize(previousMinSize);
-                    } else {
-                        frame.setMinimumSize(MIN_WINDOW_SIZE);
-                    }
+                    frame.setMinimumSize(previousMinSize != null ? previousMinSize : MIN_WINDOW_SIZE);
 
                     Rectangle restoreBounds = (previousBounds != null)
                         ? previousBounds
                         : computeFallbackWindowBounds(gc);
 
+                    // Restore both bounds and maximized state cleanly when leaving full screen.
                     if ((previousExtendedState & Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH) {
                         frame.setBounds(restoreBounds);
                         frame.setExtendedState(Frame.MAXIMIZED_BOTH);
@@ -463,6 +482,7 @@ public class Main {
                         frame.setExtendedState(Frame.NORMAL);
                     }
 
+                    // If we disposed the frame above to toggle decorations, make it visible again.
                     if (!frame.isDisplayable()) {
                         frame.setVisible(true);
                     }

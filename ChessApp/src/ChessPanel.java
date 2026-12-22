@@ -28,7 +28,7 @@ public class ChessPanel extends JPanel {
 
     private static final long serialVersionUID = 1L;
 
-    // Minimum square size keeps pieces/clicks usable even if the window is shrunk small.
+    // Minimum square size keeps pieces and clicks usable even if the window is shrunk small.
     private static final int MIN_TILE_SIZE = 36;
     private static final int DEFAULT_TILE_SIZE = 76;
 
@@ -53,9 +53,12 @@ public class ChessPanel extends JPanel {
     // Swing Timer runs on the Event Dispatch Thread (EDT), so UI updates inside it are thread-safe.
     private final Timer autoPlayTimer;
 
+    // Tracks which square is currently selected (-1 means nothing selected) and its legal moves.
     private int selectedRow = -1;
     private int selectedCol = -1;
     private List<Move> currentLegalMoves = Collections.emptyList();
+
+    // gameOverPromptShown prevents popping up the same end-of-game modal repeatedly.
     private boolean gameOver = false;
     private boolean gameOverPromptShown = false;
 
@@ -66,7 +69,7 @@ public class ChessPanel extends JPanel {
     private int lastDeclinedThreefoldCount = 0;
     private int lastDeclinedFiftyMoveClock = 0;
 
-    // Callbacks wired by the parent frame/app so ChessPanel stays decoupled from navigation/PGN upload state.
+    // Callbacks wired by the parent frame/app so ChessPanel stays decoupled from navigation and PGN state.
     private Runnable returnToLauncher = () -> { };
     private Runnable onNewGame = this::resetGame;
 
@@ -80,9 +83,11 @@ public class ChessPanel extends JPanel {
         this.statusLabel = statusLabel;
         setLayout(new BorderLayout());
 
+        // Main 8x8 board sits in the center so it can grow and shrink with the window.
         BoardCanvas boardCanvas = new BoardCanvas();
         add(boardCanvas, BorderLayout.CENTER);
 
+        // Read-only monospace text area keeps SAN move columns aligned cleanly.
         moveHistoryArea = new JTextArea(18, 22);
         moveHistoryArea.setEditable(false);
         moveHistoryArea.setFont(new Font("Monospaced", Font.PLAIN, 13));
@@ -134,6 +139,7 @@ public class ChessPanel extends JPanel {
             }
         });
 
+        // Group step/play buttons in the middle row and place Save PGN right underneath.
         JPanel navRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 4, 2));
         navRow.add(firstMoveButton);
         navRow.add(prevMoveButton);
@@ -149,6 +155,7 @@ public class ChessPanel extends JPanel {
         replayControls.add(navRow, BorderLayout.CENTER);
         replayControls.add(exportRow, BorderLayout.SOUTH);
 
+        // Sidebar holds the scrollable move list above the replay and export controls.
         JPanel historyPanel = new JPanel(new BorderLayout());
         historyPanel.setBorder(BorderFactory.createTitledBorder("PGN Move History"));
         historyPanel.add(new JScrollPane(moveHistoryArea), BorderLayout.CENTER);
@@ -163,7 +170,7 @@ public class ChessPanel extends JPanel {
     /**
      * Converts a character offset inside the PGN move history text area into a 1-based ply number.
      *
-     * Scan token-by-token so we count actual moves (both White and Black half-moves) and ignore
+     * Scans token-by-token so we count actual moves (both White and Black half-moves) and ignore
      * move numbers like "1." or game result markers like "1-0" and "1/2-1/2".
      *
      * @param offset character index in moveHistoryArea where the user clicked
@@ -192,7 +199,7 @@ public class ChessPanel extends JPanel {
             }
             String token = text.substring(start, i);
 
-            // Skip move numbers (e.g. "1.", "12...") and PGN termination/result tokens.
+            // Skip move numbers (e.g., "1.", "12...") and PGN termination/result tokens.
             if (token.matches("\\d+\\.+") || "1-0".equals(token) || "0-1".equals(token)
                 || "1/2-1/2".equals(token) || "*".equals(token)) {
                 continue;
@@ -252,6 +259,8 @@ public class ChessPanel extends JPanel {
     public ChessBoard.PgnLoadResult loadPgnText(String pgnText) {
         stopAutoPlay();
         ChessBoard.PgnLoadResult result = liveBoard.loadPgnMoves(pgnText);
+
+        // Jump straight to the end of the loaded game so the user sees the final position first.
         displayedBoard = liveBoard;
         viewPly = liveBoard.getTotalMoves();
         gameOverPromptShown = false;
@@ -284,10 +293,12 @@ public class ChessPanel extends JPanel {
         }
 
         File targetFile = chooser.getSelectedFile();
+        // Ensure files saved without an extension still get a .pgn suffix.
         if (!targetFile.getName().toLowerCase().endsWith(".pgn")) {
             targetFile = new File(targetFile.getParentFile(), targetFile.getName() + ".pgn");
         }
 
+        // Confirm before overwriting so the user doesn't accidentally wipe an existing PGN file.
         if (targetFile.exists()) {
             int overwrite = JOptionPane.showConfirmDialog(
                 this,
@@ -362,6 +373,7 @@ public class ChessPanel extends JPanel {
             stopAutoPlay();
         } else {
             if (liveBoard.getTotalMoves() == 0) return;
+            // Restart from the opening position if the user hits Play while already at the latest move.
             if (viewPly >= liveBoard.getTotalMoves()) {
                 goToPly(0);
             }
@@ -428,9 +440,11 @@ public class ChessPanel extends JPanel {
      * @param col clicked board column (0..SIZE-1)
      */
     private void handleSquareClick(int row, int col) {
+        // Prevent making live moves while inspecting an earlier ply.
         if (isViewingHistory()) return;
         stopAutoPlay();
 
+        // If a piece is already selected, see if the clicked square is one of its legal destinations.
         if (selectedRow != -1) {
             Move chosen = findMatchingMove(row, col);
             if (chosen != null) {
@@ -454,6 +468,7 @@ public class ChessPanel extends JPanel {
             }
         }
 
+        // Otherwise, select a piece belonging to the side whose turn it is (or deselect on empty/enemy click).
         Piece clicked = displayedBoard.getPiece(row, col);
         if (clicked != null && clicked.isWhite == displayedBoard.whiteToMove) {
             selectedRow = row;
@@ -487,6 +502,7 @@ public class ChessPanel extends JPanel {
             plyIndicatorLabel.setText("Live Move " + fullMove + " (" + total + " / " + total + " plies)");
         }
 
+        // Disable backward/forward buttons when already at either end of the move list.
         firstMoveButton.setEnabled(viewPly > 0);
         prevMoveButton.setEnabled(viewPly > 0);
         nextMoveButton.setEnabled(viewPly < total);
@@ -514,6 +530,7 @@ public class ChessPanel extends JPanel {
                 finishAsDraw("threefold repetition");
                 return;
             }
+            // Remember the count when declined so we don't pop up on every single move afterward.
             threefoldPromptDeclined = true;
             lastDeclinedThreefoldCount = currentCount;
         }
@@ -577,6 +594,7 @@ public class ChessPanel extends JPanel {
      * Displays the game-over dialog once when the live game ends and the user isn't viewing history.
      */
     private void checkGameOverDialogIfNeeded() {
+        // Avoid popping up over a historical board view or showing the same dialog twice.
         if (!gameOver || gameOverPromptShown || isViewingHistory()) {
             return;
         }
@@ -622,7 +640,7 @@ public class ChessPanel extends JPanel {
     /**
      * Prompts the user to pick a promotion piece when a move has a non-null promotionType.
      *
-     * Defaults to Queen if the dialog is closed/dismissed without picking an option.
+     * Defaults to Queen if the dialog is closed or dismissed without picking an option.
      *
      * @param m candidate move being played
      * @return move with the chosen promotion piece type, or m unchanged if not a promotion
@@ -642,6 +660,7 @@ public class ChessPanel extends JPanel {
             options[0]
         );
 
+        // Fall back to a Queen if the user closes the dialog without choosing.
         Piece.Type selectedType = switch (choice) {
             case 1 -> Piece.Type.ROOK;
             case 2 -> Piece.Type.BISHOP;
@@ -668,7 +687,7 @@ public class ChessPanel extends JPanel {
         String status = displayedBoard.getGameStatus();
         String scoreText = "Score (W-B): " + liveBoard.getFormattedFideScore();
         if (isViewingHistory()) {
-            statusLabel.setText("History View (" + viewPly + "/" + liveBoard.getTotalMoves() + ") — "
+            statusLabel.setText("History View (" + viewPly + "/" + liveBoard.getTotalMoves() + ") - "
                 + status + " | " + scoreText);
         } else {
             statusLabel.setText(status + " | " + scoreText);
@@ -739,6 +758,7 @@ public class ChessPanel extends JPanel {
         private BoardMetrics computeBoardMetrics() {
             int availableW = Math.max(1, getWidth());
             int availableH = Math.max(1, getHeight());
+            // Use the smaller dimension so the 8x8 grid stays square and centered in non-square panels.
             int boardSpan = Math.min(availableW, availableH);
             int tileSize = Math.max(MIN_TILE_SIZE, boardSpan / ChessBoard.SIZE);
             int totalBoardSize = tileSize * ChessBoard.SIZE;
@@ -756,6 +776,7 @@ public class ChessPanel extends JPanel {
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
             Graphics2D g2 = (Graphics2D) g;
+            // Smooth edges on legal-move circles and Unicode piece glyphs across window sizes.
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
 
