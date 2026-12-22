@@ -1164,7 +1164,7 @@ public class ChessBoard {
             return (sideToMove ? "Black" : "White") + " wins by checkmate!";
         }
         if (!hasMoves) {
-            return "Draw by stalemate.";
+            return "Draw by stalemate."; //Follows FIDE rules
         }
         if (isInsufficientMaterial()) {
             return "Draw by insufficient material.";
