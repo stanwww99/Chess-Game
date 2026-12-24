@@ -35,6 +35,7 @@ public class ChessPanel extends JPanel {
      * Represents a single ply node in the Analysis Mode variation tree.
      * The root node represents the starting position (ply 0, moveFromParent = null).
      */
+    @SuppressWarnings("unused")
     private static final class GameNode {
         final GameNode parent;
         final Move moveFromParent;
@@ -49,7 +50,7 @@ public class ChessPanel extends JPanel {
             this.ply = ply;
         }
 
-        @SuppressWarnings("unused")
+
 		boolean isRoot() {
             return parent == null;
         }
