@@ -49,7 +49,8 @@ public class ChessPanel extends JPanel {
             this.ply = ply;
         }
 
-        boolean isRoot() {
+        @SuppressWarnings("unused")
+		boolean isRoot() {
             return parent == null;
         }
 
