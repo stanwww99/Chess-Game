@@ -10,15 +10,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 /**
  * Swing UI panel for an independent chess mode, supporting either live gameplay
- * or move-by-move analysis, variation branching, and PGN import and export.
+ * or move-by-move analysis, multi-branch variation trees, and PGN import/export.
  *
  * @author Stanley Weng
- * @date Dec 21 2026
+ * @date Dec 23 2026
  */
 public class ChessPanel extends JPanel {
 
@@ -30,16 +31,81 @@ public class ChessPanel extends JPanel {
         ANALYSIS
     }
 
+    /**
+     * Represents a single ply node in the Analysis Mode variation tree.
+     * The root node represents the starting position (ply 0, moveFromParent = null).
+     */
+    private static final class GameNode {
+        final GameNode parent;
+        final Move moveFromParent;
+        final String san;
+        final int ply;
+        final List<GameNode> children = new ArrayList<>();
+
+        GameNode(GameNode parent, Move moveFromParent, String san, int ply) {
+            this.parent = parent;
+            this.moveFromParent = moveFromParent;
+            this.san = san;
+            this.ply = ply;
+        }
+
+        boolean isRoot() {
+            return parent == null;
+        }
+
+        GameNode mainChild() {
+            return children.isEmpty() ? null : children.get(0);
+        }
+
+        GameNode findChild(Move move) {
+            for (GameNode child : children) {
+                if (movesEqual(child.moveFromParent, move)) {
+                    return child;
+                }
+            }
+            return null;
+        }
+
+        GameNode addOrGetChild(Move move, String san) {
+            GameNode existing = findChild(move);
+            if (existing != null) {
+                return existing;
+            }
+            GameNode created = new GameNode(this, move, san, this.ply + 1);
+            children.add(created);
+            return created;
+        }
+
+        private static boolean movesEqual(Move a, Move b) {
+            if (a == b) return true;
+            if (a == null || b == null) return false;
+            return a.fromRow == b.fromRow
+                && a.fromCol == b.fromCol
+                && a.toRow == b.toRow
+                && a.toCol == b.toCol
+                && a.isCastling == b.isCastling
+                && a.isEnPassant == b.isEnPassant
+                && a.promotionType == b.promotionType;
+        }
+    }
+
     private static final long serialVersionUID = 1L;
 
     private static final int MIN_TILE_SIZE = 36;
     private static final int DEFAULT_TILE_SIZE = 76;
+    private static final int PGN_LINE_LIMIT = 80;
 
     private final Mode mode;
-    // Keep liveBoard as the authoritative game record while displayedBoard can point to a
-    // temporary snapshot board when stepping through earlier plies in Analysis Mode.
+
+    // In GAME mode, liveBoard is the authoritative board.
+    // In ANALYSIS mode, analysisRoot + currentNode define the active variation branch,
+    // and activeBranchBoard holds the materialized board along the active branch.
     private final ChessBoard liveBoard = new ChessBoard();
+    private ChessBoard activeBranchBoard = new ChessBoard();
     private ChessBoard displayedBoard = liveBoard;
+
+    private GameNode analysisRoot = new GameNode(null, null, null, 0);
+    private GameNode currentNode = analysisRoot;
 
     private boolean boardFlipped = false;
     private int viewPly = 0;
@@ -47,6 +113,9 @@ public class ChessPanel extends JPanel {
     private final JLabel statusLabel;
     private final JTextArea moveHistoryArea;
     private final JLabel plyIndicatorLabel;
+    private final JComboBox<String> branchComboBox;
+    private final List<GameNode> branchChoices = new ArrayList<>();
+    private boolean updatingBranchCombo = false;
 
     private final JButton firstMoveButton;
     private final JButton prevMoveButton;
@@ -82,7 +151,7 @@ public class ChessPanel extends JPanel {
      * @param statusLabel shared status label updated as moves or game states change
      */
     @SuppressWarnings("unused")
-	public ChessPanel(Mode mode, JLabel statusLabel) {
+    public ChessPanel(Mode mode, JLabel statusLabel) {
         this.mode = (mode != null) ? mode : Mode.GAME;
         this.statusLabel = statusLabel;
         setLayout(new BorderLayout());
@@ -94,10 +163,21 @@ public class ChessPanel extends JPanel {
         boardWrapper.add(boardCanvas, BorderLayout.CENTER);
         add(boardWrapper, BorderLayout.CENTER);
 
-        moveHistoryArea = new JTextArea(18, 22);
+        moveHistoryArea = new JTextArea(18, 26);
         moveHistoryArea.setEditable(false);
         moveHistoryArea.setFont(new Font("Monospaced", Font.PLAIN, 13));
         moveHistoryArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+
+        branchComboBox = new JComboBox<>();
+        branchComboBox.setToolTipText("Switch between variations from the current position or active branch");
+        branchComboBox.addActionListener(e -> {
+            if (updatingBranchCombo || this.mode != Mode.ANALYSIS) return;
+            int idx = branchComboBox.getSelectedIndex();
+            if (idx >= 0 && idx < branchChoices.size()) {
+                stopAutoPlay();
+                jumpToNode(branchChoices.get(idx));
+            }
+        });
 
         firstMoveButton = new JButton("|<");
         prevMoveButton = new JButton("<");
@@ -109,29 +189,28 @@ public class ChessPanel extends JPanel {
         clearPgnButton = new JButton("Clear PGN");
         exportPgnButton = new JButton("Save PGN");
 
-        firstMoveButton.setToolTipText("Jump to the start of the game (Home)");
+        firstMoveButton.setToolTipText("Jump to the start of the line (Home)");
         prevMoveButton.setToolTipText("Step back one move (Left Arrow)");
         nextMoveButton.setToolTipText("Step forward one move (Right Arrow)");
-        lastMoveButton.setToolTipText("Jump to the latest move (End)");
-        playToggleButton.setToolTipText("Play or pause automatic move replay");
+        lastMoveButton.setToolTipText("Jump to the end of the current branch (End)");
+        playToggleButton.setToolTipText("Play or pause automatic move replay along current branch");
         flipBoardButton.setToolTipText("Flip board orientation");
         uploadPgnButton.setToolTipText("Load a .pgn file into Analysis Mode");
-        clearPgnButton.setToolTipText("Clear analysis moves/PGN and reset board");
-        exportPgnButton.setToolTipText("Export the game to a .pgn file");
+        clearPgnButton.setToolTipText("Clear analysis branches/PGN and reset board");
+        exportPgnButton.setToolTipText("Save PGN for the current branch");
 
         firstMoveButton.addActionListener(e -> goToPly(0));
         prevMoveButton.addActionListener(e -> goToPly(viewPly - 1));
         nextMoveButton.addActionListener(e -> goToPly(viewPly + 1));
-        lastMoveButton.addActionListener(e -> goToPly(liveBoard.getTotalMoves()));
+        lastMoveButton.addActionListener(e -> goToPly(getActiveBranchTotalPlies()));
         playToggleButton.addActionListener(e -> toggleAutoPlay());
         flipBoardButton.addActionListener(e -> flipBoard());
         uploadPgnButton.addActionListener(e -> promptUploadPgn());
         clearPgnButton.addActionListener(e -> resetGame());
         exportPgnButton.addActionListener(e -> exportPgnFile());
 
-        // Auto-play steps forward one ply at a time and stops automatically at the end of the line.
         autoPlayTimer = new Timer(650, e -> {
-            if (viewPly < liveBoard.getTotalMoves()) {
+            if (viewPly < getActiveBranchTotalPlies()) {
                 goToPly(viewPly + 1);
             } else {
                 stopAutoPlay();
@@ -142,19 +221,22 @@ public class ChessPanel extends JPanel {
         plyIndicatorLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
         plyIndicatorLabel.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
 
-        // Only Analysis Mode exposes replay transport controls, PGN import/clear actions,
-        // click-to-jump move history, and keyboard ply navigation.
         if (this.mode == Mode.ANALYSIS) {
             moveHistoryArea.addMouseListener(new MouseAdapter() {
                 @Override
                 public void mouseClicked(MouseEvent e) {
                     int ply = plyIndexAtOffset(moveHistoryArea.viewToModel2D(e.getPoint()));
-                    if (ply > 0) {
+                    if (ply >= 0) {
                         stopAutoPlay();
                         goToPly(ply);
                     }
                 }
             });
+
+            JPanel branchPanel = new JPanel(new BorderLayout(4, 0));
+            branchPanel.setBorder(BorderFactory.createEmptyBorder(2, 6, 4, 6));
+            branchPanel.add(new JLabel("Branch:"), BorderLayout.WEST);
+            branchPanel.add(branchComboBox, BorderLayout.CENTER);
 
             JPanel navRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 4, 2));
             navRow.add(firstMoveButton);
@@ -169,14 +251,18 @@ public class ChessPanel extends JPanel {
             analysisRow.add(clearPgnButton);
             analysisRow.add(exportPgnButton);
 
+            JPanel topHistory = new JPanel(new BorderLayout());
+            topHistory.add(branchPanel, BorderLayout.NORTH);
+            topHistory.add(new JScrollPane(moveHistoryArea), BorderLayout.CENTER);
+
             JPanel replayControls = new JPanel(new BorderLayout());
             replayControls.add(plyIndicatorLabel, BorderLayout.NORTH);
             replayControls.add(navRow, BorderLayout.CENTER);
             replayControls.add(analysisRow, BorderLayout.SOUTH);
 
             JPanel historyPanel = new JPanel(new BorderLayout());
-            historyPanel.setBorder(BorderFactory.createTitledBorder("Analysis Move History"));
-            historyPanel.add(new JScrollPane(moveHistoryArea), BorderLayout.CENTER);
+            historyPanel.setBorder(BorderFactory.createTitledBorder("Analysis Branches & Moves"));
+            historyPanel.add(topHistory, BorderLayout.CENTER);
             historyPanel.add(replayControls, BorderLayout.SOUTH);
             add(historyPanel, BorderLayout.EAST);
 
@@ -193,26 +279,15 @@ public class ChessPanel extends JPanel {
         updateReplayControls();
     }
 
-    /**
-     * Returns the operating mode of this panel.
-     *
-     * @return GAME or ANALYSIS
-     */
     public Mode getMode() {
         return mode;
     }
 
-    /**
-     * Toggles whether the board is rendered from Black's perspective and repaints the view.
-     */
     public void flipBoard() {
         boardFlipped = !boardFlipped;
         repaint();
     }
 
-    /**
-     * Binds Left, Right, Home, and End keys for ply navigation when in Analysis Mode.
-     */
     private void installAnalysisNavigationKeys() {
         InputMap im = getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW);
         ActionMap am = getActionMap();
@@ -245,14 +320,11 @@ public class ChessPanel extends JPanel {
         am.put("lastPly", new AbstractAction() {
             @Override
             public void actionPerformed(java.awt.event.ActionEvent e) {
-                goToPly(liveBoard.getTotalMoves());
+                goToPly(getActiveBranchTotalPlies());
             }
         });
     }
 
-    /**
-     * Opens a file chooser to load a PGN file into Analysis Mode and warns on partial loads.
-     */
     public void promptUploadPgn() {
         if (mode != Mode.ANALYSIS) return;
         stopAutoPlay();
@@ -264,7 +336,6 @@ public class ChessPanel extends JPanel {
             try {
                 String content = Files.readString(selected.toPath(), StandardCharsets.UTF_8);
                 ChessBoard.PgnLoadResult loadResult = loadPgnText(content);
-                // Alert the user when a PGN is partially valid so they know later moves were not loaded.
                 if (loadResult.stoppedEarly()) {
                     JOptionPane.showMessageDialog(
                         this,
@@ -286,22 +357,17 @@ public class ChessPanel extends JPanel {
         }
     }
 
-    /**
-     * Maps a character offset inside the move history text area back to its 1-based half-move index.
-     */
     private int plyIndexAtOffset(int offset) {
         String text = moveHistoryArea.getText();
         if (text == null || text.isEmpty() || offset < 0 || offset >= text.length()) {
             return -1;
         }
 
-        int totalPlies = liveBoard.getTotalMoves();
+        int totalPlies = getActiveBranchTotalPlies();
         int ply = 0;
         int i = 0;
         int n = text.length();
 
-        // Walk whitespace-delimited tokens and ignore full-move numbers and result markers
-        // so clicking a move string maps accurately to the ply that move created.
         while (i < n && ply < totalPlies) {
             while (i < n && Character.isWhitespace(text.charAt(i))) i++;
             if (i >= n) break;
@@ -321,9 +387,6 @@ public class ChessPanel extends JPanel {
         return -1;
     }
 
-    /**
-     * Clears tracked draw-offer refusal counters when a game resets or loads a new PGN.
-     */
     private void resetDrawPromptState() {
         threefoldPromptDeclined = false;
         fiftyMovePromptDeclined = false;
@@ -331,37 +394,20 @@ public class ChessPanel extends JPanel {
         lastDeclinedFiftyMoveClock = 0;
     }
 
-    /**
-     * Sets the callback invoked when the user exits to the launcher screen.
-     *
-     * @param returnToLauncher callback to return to the main menu, or null for a no-op
-     */
     public void setReturnToLauncher(Runnable returnToLauncher) {
         this.returnToLauncher = (returnToLauncher != null) ? returnToLauncher : () -> { };
     }
 
-    /**
-     * Sets the callback invoked when the user chooses to start a new game from a dialog.
-     *
-     * @param onNewGame callback to start a fresh game, or null to default to resetGame
-     */
     public void setOnNewGame(Runnable onNewGame) {
         this.onNewGame = (onNewGame != null) ? onNewGame : this::resetGame;
     }
 
-    /**
-     * Loads a PGN string into the live board, refreshes all UI controls, and returns the load summary.
-     *
-     * @param pgnText PGN text to parse
-     * @return result details from loading the PGN moves
-     */
     public ChessBoard.PgnLoadResult loadPgnText(String pgnText) {
         stopAutoPlay();
         ChessBoard.PgnLoadResult result = liveBoard.loadPgnMoves(pgnText);
-        displayedBoard = liveBoard;
-        viewPly = liveBoard.getTotalMoves();
-        // Keep gameOverPromptShown aligned with current gameOver so loading a PGN does not
-        // pop up a stale end-of-game dialog from a prior game or re-trigger on a finished PGN.
+        rebuildAnalysisTreeFromLiveBoard();
+        viewPly = getActiveBranchTotalPlies();
+        displayedBoard = activeBranchBoard;
         gameOverPromptShown = gameOver;
         resetDrawPromptState();
         clearSelection();
@@ -373,20 +419,111 @@ public class ChessPanel extends JPanel {
     }
 
     /**
-     * Prompts the user to save the current game as a PGN file with overwrite confirmation.
+     * Rebuilds the Analysis variation tree so the loaded PGN becomes the mainline (branch 0).
+     */
+    private void rebuildAnalysisTreeFromLiveBoard() {
+        analysisRoot = new GameNode(null, null, null, 0);
+        GameNode cursor = analysisRoot;
+        List<Move> moves = getPlayedMovesFromBoard(liveBoard);
+        List<String> sans = liveBoard.getMoveHistory();
+
+        ChessBoard walker = new ChessBoard();
+        for (int i = 0; i < moves.size(); i++) {
+            Move m = moves.get(i);
+            String san = (i < sans.size()) ? sans.get(i) : formatMoveFallback(walker, m);
+            cursor = cursor.addOrGetChild(m, san);
+            walker.makeMove(m);
+        }
+
+        currentNode = cursor;
+        syncActiveBranchBoardToCurrentNode();
+    }
+
+    private List<Move> getPlayedMovesFromBoard(ChessBoard board) {
+        List<Move> list = new ArrayList<>();
+        int total = board.getTotalMoves();
+        for (int ply = 1; ply <= total; ply++) {
+            ChessBoard before = board.boardAtPly(ply - 1);
+            ChessBoard after = board.boardAtPly(ply);
+            Move found = inferMoveBetween(before, after);
+            if (found != null) {
+                list.add(found);
+            }
+        }
+        return list;
+    }
+
+    private Move inferMoveBetween(ChessBoard before, ChessBoard after) {
+        for (int r = 0; r < ChessBoard.SIZE; r++) {
+            for (int c = 0; c < ChessBoard.SIZE; c++) {
+                Piece p = before.getPiece(r, c);
+                if (p != null && p.isWhite == before.whiteToMove) {
+                    for (Move candidate : before.getLegalMovesForPiece(r, c)) {
+                        ChessBoard test = before.copy();
+                        test.makeMove(candidate);
+                        if (boardsEqualGridAndTurn(test, after)) {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean boardsEqualGridAndTurn(ChessBoard a, ChessBoard b) {
+        if (a.whiteToMove != b.whiteToMove) return false;
+        for (int r = 0; r < ChessBoard.SIZE; r++) {
+            for (int c = 0; c < ChessBoard.SIZE; c++) {
+                Piece pa = a.getPiece(r, c);
+                Piece pb = b.getPiece(r, c);
+                if (pa == null && pb == null) continue;
+                if (pa == null || pb == null) return false;
+                if (pa.type != pb.type || pa.isWhite != pb.isWhite) return false;
+            }
+        }
+        return true;
+    }
+
+    private String formatMoveFallback(ChessBoard board, Move m) {
+        char f1 = (char) ('a' + m.fromCol);
+        int r1 = ChessBoard.SIZE - m.fromRow;
+        char f2 = (char) ('a' + m.toCol);
+        int r2 = ChessBoard.SIZE - m.toRow;
+        return "" + f1 + r1 + f2 + r2;
+    }
+
+    /**
+     * Prompts the user to save the current branch (or full variation tree in Analysis Mode) as a PGN file.
      */
     public void exportPgnFile() {
         stopAutoPlay();
 
+        boolean exportFullTree = false;
+        if (mode == Mode.ANALYSIS && treeHasVariations(analysisRoot)) {
+            String[] saveOptions = {"Current Branch", "All Variations (Tree)"};
+            int scopeChoice = JOptionPane.showOptionDialog(
+                this,
+                "Multiple analysis branches exist.\nWhich PGN would you like to save?",
+                "Save PGN Scope",
+                JOptionPane.DEFAULT_OPTION,
+                JOptionPane.QUESTION_MESSAGE,
+                null,
+                saveOptions,
+                saveOptions[0]
+            );
+            if (scopeChoice == JOptionPane.CLOSED_OPTION) return;
+            exportFullTree = (scopeChoice == 1);
+        }
+
         JFileChooser chooser = new JFileChooser();
-        chooser.setDialogTitle("Export Game as PGN");
+        chooser.setDialogTitle(mode == Mode.ANALYSIS ? "Save Current Branch PGN" : "Export Game as PGN");
         chooser.setFileFilter(new FileNameExtensionFilter("Portable Game Notation (*.pgn)", "pgn"));
-        chooser.setSelectedFile(new File("chess-game.pgn"));
+        chooser.setSelectedFile(new File(mode == Mode.ANALYSIS ? "chess-branch.pgn" : "chess-game.pgn"));
 
         if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
 
         File targetFile = chooser.getSelectedFile();
-        // Append the .pgn suffix automatically if the user omitted an extension.
         if (!targetFile.getName().toLowerCase().endsWith(".pgn")) {
             targetFile = new File(targetFile.getParentFile(), targetFile.getName() + ".pgn");
         }
@@ -403,17 +540,14 @@ public class ChessPanel extends JPanel {
         }
 
         String dateString = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy.MM.dd"));
-        String pgnContent = liveBoard.toPgnDocument(
-            "FIDE Chess Game",
-            "FIDE Chess App",
-            dateString,
-            "White",
-            "Black"
-        );
+        String pgnContent = buildPgnDocumentForCurrentState(dateString, exportFullTree);
 
         try {
             Files.writeString(targetFile.toPath(), pgnContent, StandardCharsets.UTF_8);
-            statusLabel.setText("Exported PGN to " + targetFile.getName() + " | " + buildStatusSuffix());
+            String scopeLabel = (mode == Mode.ANALYSIS)
+                ? (exportFullTree ? "all variations" : "current branch")
+                : "game";
+            statusLabel.setText("Exported " + scopeLabel + " PGN to " + targetFile.getName() + " | " + buildStatusSuffix());
         } catch (IOException ex) {
             JOptionPane.showMessageDialog(
                 this,
@@ -424,20 +558,213 @@ public class ChessPanel extends JPanel {
         }
     }
 
+    private String buildPgnDocumentForCurrentState(String dateString, boolean exportFullTree) {
+        if (mode != Mode.ANALYSIS) {
+            return liveBoard.toPgnDocument("FIDE Chess Game", "FIDE Chess App", dateString, "White", "Black");
+        }
+
+        ChessBoard branchBoard = buildBoardForCurrentBranchEnd();
+        String resultToken = branchBoard.getLiveBoardResultToken();
+        String moveText = exportFullTree ? buildFullTreePgnMoveText(branchBoard) : buildCurrentBranchPgnMoveText(branchBoard);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("[Event \"").append(exportFullTree ? "FIDE Analysis Tree" : "FIDE Analysis Branch").append("\"]\n");
+        sb.append("[Site \"FIDE Chess App\"]\n");
+        sb.append("[Date \"").append(dateString).append("\"]\n");
+        sb.append("[Round \"-\"]\n");
+        sb.append("[White \"White\"]\n");
+        sb.append("[Black \"Black\"]\n");
+        sb.append("[Result \"").append(resultToken).append("\"]\n\n");
+        sb.append(moveText).append("\n");
+        return sb.toString();
+    }
+
     /**
-     * Moves the Analysis Mode view to the target ply, clamping within the recorded move range.
-     *
-     * @param targetPly desired half-move index to view
+     * Builds PGN movetext from root to the leaf at the end of the active branch.
      */
+    private String buildCurrentBranchPgnMoveText(ChessBoard branchEndBoard) {
+        List<GameNode> path = getActiveBranchPathToEnd();
+        StringBuilder sb = new StringBuilder();
+        int[] lineLen = {0};
+
+        for (int i = 1; i < path.size(); i++) {
+            GameNode node = path.get(i);
+            int plyZeroBased = i - 1;
+            String token;
+            if (plyZeroBased % 2 == 0) {
+                token = ((plyZeroBased / 2) + 1) + ". " + node.san;
+            } else {
+                token = node.san;
+            }
+            appendWrappedToken(sb, lineLen, token);
+        }
+
+        appendWrappedToken(sb, lineLen, branchEndBoard.getLiveBoardResultToken());
+        return sb.toString();
+    }
+
+    /**
+     * Builds PGN movetext including parenthesized sidetracks across the variation tree.
+     */
+    private String buildFullTreePgnMoveText(ChessBoard branchEndBoard) {
+        StringBuilder sb = new StringBuilder();
+        int[] lineLen = {0};
+        appendTreeTokens(analysisRoot, sb, lineLen, true);
+        appendWrappedToken(sb, lineLen, branchEndBoard.getLiveBoardResultToken());
+        return sb.toString();
+    }
+
+    private void appendTreeTokens(GameNode node, StringBuilder sb, int[] lineLen, boolean needMoveNumForNext) {
+        if (node.children.isEmpty()) return;
+
+        GameNode mainChild = node.children.get(0);
+        int plyZero = mainChild.ply - 1;
+        boolean whiteMove = (plyZero % 2 == 0);
+        int moveNum = (plyZero / 2) + 1;
+
+        String mainToken = whiteMove
+            ? (moveNum + ". " + mainChild.san)
+            : (needMoveNumForNext ? (moveNum + "... " + mainChild.san) : mainChild.san);
+        appendWrappedToken(sb, lineLen, mainToken);
+
+        // Emit alternate branches from this same parent node inside parentheses
+        for (int i = 1; i < node.children.size(); i++) {
+            GameNode sidetrack = node.children.get(i);
+            int sPlyZero = sidetrack.ply - 1;
+            boolean sWhite = (sPlyZero % 2 == 0);
+            int sMoveNum = (sPlyZero / 2) + 1;
+
+            appendWrappedToken(sb, lineLen, "(");
+            String firstAlt = sWhite ? (sMoveNum + ". " + sidetrack.san) : (sMoveNum + "... " + sidetrack.san);
+            appendWrappedToken(sb, lineLen, firstAlt);
+            appendSublineAfterNode(sidetrack, sb, lineLen);
+            appendWrappedToken(sb, lineLen, ")");
+        }
+
+        boolean nextNeedsBlackNum = !node.children.subList(1, node.children.size()).isEmpty();
+        appendTreeTokens(mainChild, sb, lineLen, nextNeedsBlackNum);
+    }
+
+    private void appendSublineAfterNode(GameNode startNode, StringBuilder sb, int[] lineLen) {
+        GameNode curr = startNode;
+        while (!curr.children.isEmpty()) {
+            GameNode next = curr.children.get(0);
+            int plyZero = next.ply - 1;
+            boolean whiteMove = (plyZero % 2 == 0);
+            int moveNum = (plyZero / 2) + 1;
+
+            String tok = whiteMove ? (moveNum + ". " + next.san) : next.san;
+            appendWrappedToken(sb, lineLen, tok);
+
+            for (int i = 1; i < curr.children.size(); i++) {
+                GameNode alt = curr.children.get(i);
+                int aPlyZero = alt.ply - 1;
+                boolean aWhite = (aPlyZero % 2 == 0);
+                int aMoveNum = (aPlyZero / 2) + 1;
+
+                appendWrappedToken(sb, lineLen, "(");
+                String firstAlt = aWhite ? (aMoveNum + ". " + alt.san) : (aMoveNum + "... " + alt.san);
+                appendWrappedToken(sb, lineLen, firstAlt);
+                appendSublineAfterNode(alt, sb, lineLen);
+                appendWrappedToken(sb, lineLen, ")");
+            }
+            curr = next;
+        }
+    }
+
+    private void appendWrappedToken(StringBuilder sb, int[] lineLength, String token) {
+        if (token == null || token.isEmpty()) return;
+        if (sb.length() == 0) {
+            sb.append(token);
+            lineLength[0] = token.length();
+        } else if (lineLength[0] + 1 + token.length() > PGN_LINE_LIMIT) {
+            sb.append('\n').append(token);
+            lineLength[0] = token.length();
+        } else {
+            sb.append(' ').append(token);
+            lineLength[0] += 1 + token.length();
+        }
+    }
+
+    private boolean treeHasVariations(GameNode node) {
+        if (node.children.size() > 1) return true;
+        for (GameNode child : node.children) {
+            if (treeHasVariations(child)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Returns nodes from root down to the end of the active branch (following mainChild() past currentNode).
+     */
+    private List<GameNode> getActiveBranchPathToEnd() {
+        List<GameNode> prefix = new ArrayList<>();
+        GameNode walk = currentNode;
+        while (walk != null) {
+            prefix.add(walk);
+            walk = walk.parent;
+        }
+        Collections.reverse(prefix);
+
+        GameNode tail = currentNode.mainChild();
+        while (tail != null) {
+            prefix.add(tail);
+            tail = tail.mainChild();
+        }
+        return prefix;
+    }
+
+    private int getActiveBranchTotalPlies() {
+        if (mode != Mode.ANALYSIS) return liveBoard.getTotalMoves();
+        List<GameNode> path = getActiveBranchPathToEnd();
+        return Math.max(0, path.size() - 1);
+    }
+
+    private ChessBoard buildBoardForCurrentBranchEnd() {
+        ChessBoard board = new ChessBoard();
+        List<GameNode> path = getActiveBranchPathToEnd();
+        for (int i = 1; i < path.size(); i++) {
+            Move m = path.get(i).moveFromParent;
+            if (m != null) {
+                board.makeMove(m);
+            }
+        }
+        return board;
+    }
+
+    /**
+     * Updates activeBranchBoard so it reflects the full active branch from root to branch end,
+     * and sets displayedBoard to the snapshot at viewPly.
+     */
+    private void syncActiveBranchBoardToCurrentNode() {
+        activeBranchBoard = buildBoardForCurrentBranchEnd();
+        int maxPly = getActiveBranchTotalPlies();
+        viewPly = Math.max(0, Math.min(viewPly, maxPly));
+        displayedBoard = (viewPly == maxPly) ? activeBranchBoard : activeBranchBoard.boardAtPly(viewPly);
+    }
+
+    private void jumpToNode(GameNode targetNode) {
+        if (mode != Mode.ANALYSIS || targetNode == null) return;
+        clearSelection();
+        currentNode = targetNode;
+        viewPly = targetNode.ply;
+        syncActiveBranchBoardToCurrentNode();
+        updateMoveHistoryView();
+        refreshStatus();
+        updateReplayControls();
+        repaint();
+    }
+
     public void goToPly(int targetPly) {
         if (mode != Mode.ANALYSIS) return;
-        int maxPly = liveBoard.getTotalMoves();
+        List<GameNode> branchPath = getActiveBranchPathToEnd();
+        int maxPly = Math.max(0, branchPath.size() - 1);
         int clamped = Math.max(0, Math.min(targetPly, maxPly));
         clearSelection();
 
         viewPly = clamped;
-        // Reuse liveBoard directly at the latest ply so subsequent moves mutate the live history.
-        displayedBoard = (viewPly == maxPly) ? liveBoard : liveBoard.boardAtPly(viewPly);
+        currentNode = branchPath.get(clamped);
+        displayedBoard = (viewPly == maxPly) ? activeBranchBoard : activeBranchBoard.boardAtPly(viewPly);
 
         if (viewPly >= maxPly) stopAutoPlay();
 
@@ -447,39 +774,27 @@ public class ChessPanel extends JPanel {
         repaint();
     }
 
-    /**
-     * Starts or pauses automatic step-by-step replay in Analysis Mode.
-     */
     private void toggleAutoPlay() {
         if (autoPlayTimer.isRunning()) {
             stopAutoPlay();
         } else {
-            if (liveBoard.getTotalMoves() == 0) return;
-            // Restart from ply 0 if the user clicks Play while already at the end of the game.
-            if (viewPly >= liveBoard.getTotalMoves()) goToPly(0);
+            if (getActiveBranchTotalPlies() == 0) return;
+            if (viewPly >= getActiveBranchTotalPlies()) goToPly(0);
             playToggleButton.setText("Pause");
             autoPlayTimer.start();
         }
     }
 
-    /**
-     * Stops automatic replay and restores the play button label.
-     */
     private void stopAutoPlay() {
         if (autoPlayTimer.isRunning()) autoPlayTimer.stop();
         playToggleButton.setText("Play");
     }
 
-    /**
-     * Indicates whether Analysis Mode is currently inspecting an earlier ply rather than the latest move.
-     */
     private boolean isViewingHistory() {
-        return mode == Mode.ANALYSIS && viewPly < liveBoard.getTotalMoves();
+        if (mode != Mode.ANALYSIS) return false;
+        return viewPly < getActiveBranchTotalPlies();
     }
 
-    /**
-     * Prompts the opponent to accept or decline a draw offer from the side whose turn it is.
-     */
     public void proposeDraw() {
         if (mode != Mode.ANALYSIS && gameOver) return;
         stopAutoPlay();
@@ -505,9 +820,6 @@ public class ChessPanel extends JPanel {
         }
     }
 
-    /**
-     * Confirms and processes a resignation by the side whose turn it is in Game Mode.
-     */
     public void resignGame() {
         if (mode != Mode.GAME || gameOver || liveBoard.isResigned()) return;
         stopAutoPlay();
@@ -552,9 +864,6 @@ public class ChessPanel extends JPanel {
         else if (afterChoice == 1) returnToLauncher.run();
     }
 
-    /**
-     * Processes a board square click to execute a selected legal move or select a friendly piece.
-     */
     private void handleSquareClick(int row, int col) {
         if (mode == Mode.GAME && gameOver) return;
         stopAutoPlay();
@@ -563,15 +872,18 @@ public class ChessPanel extends JPanel {
             Move chosen = findMatchingMove(row, col);
             if (chosen != null) {
                 Move finalMove = promptPromotionIfNeeded(chosen);
-                // When editing from a historical ply in Analysis Mode, branch from viewPly so
-                // abandoned future moves do not remain in the move history.
-                if (mode == Mode.ANALYSIS && isViewingHistory()) {
-                    liveBoard.branchFromPly(viewPly, finalMove);
+
+                if (mode == Mode.ANALYSIS) {
+                    ChessBoard boardAtCurrentNode = buildBoardAtNode(currentNode);
+                    String san = computeSanForMove(boardAtCurrentNode, finalMove);
+                    currentNode = currentNode.addOrGetChild(finalMove, san);
+                    viewPly = currentNode.ply;
+                    syncActiveBranchBoardToCurrentNode();
                 } else {
                     liveBoard.makeMove(finalMove);
+                    viewPly = liveBoard.getTotalMoves();
+                    displayedBoard = liveBoard;
                 }
-                viewPly = liveBoard.getTotalMoves();
-                displayedBoard = liveBoard;
 
                 clearSelection();
                 updateMoveHistoryView();
@@ -598,22 +910,119 @@ public class ChessPanel extends JPanel {
         repaint();
     }
 
-    /**
-     * Refreshes the move history text area and scrolls to the end of the movetext.
-     */
-    private void updateMoveHistoryView() {
-        moveHistoryArea.setText(liveBoard.getPgnMoveText());
-        moveHistoryArea.setCaretPosition(moveHistoryArea.getDocument().getLength());
+    private ChessBoard buildBoardAtNode(GameNode target) {
+        List<GameNode> chain = new ArrayList<>();
+        GameNode walk = target;
+        while (walk != null) {
+            chain.add(walk);
+            walk = walk.parent;
+        }
+        Collections.reverse(chain);
+
+        ChessBoard b = new ChessBoard();
+        for (int i = 1; i < chain.size(); i++) {
+            Move m = chain.get(i).moveFromParent;
+            if (m != null) {
+                b.makeMove(m);
+            }
+        }
+        return b;
     }
 
-    /**
-     * Updates the ply label and enables or disables navigation buttons in Analysis Mode.
-     */
+    private String computeSanForMove(ChessBoard positionBeforeMove, Move move) {
+        ChessBoard sim = positionBeforeMove.copy();
+        int beforeCount = sim.getMoveHistory().size();
+        sim.makeMove(move);
+        List<String> hist = sim.getMoveHistory();
+        if (hist.size() > beforeCount) {
+            return hist.get(beforeCount);
+        }
+        return formatMoveFallback(positionBeforeMove, move);
+    }
+
+    private void updateMoveHistoryView() {
+        if (mode == Mode.ANALYSIS) {
+            moveHistoryArea.setText(buildCurrentBranchMoveListText());
+        } else {
+            moveHistoryArea.setText(liveBoard.getPgnMoveText());
+        }
+        moveHistoryArea.setCaretPosition(moveHistoryArea.getDocument().getLength());
+        refreshBranchComboBox();
+    }
+
+    private String buildCurrentBranchMoveListText() {
+        List<GameNode> path = getActiveBranchPathToEnd();
+        if (path.size() <= 1) {
+            return "(Start of branch)";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < path.size(); i++) {
+            GameNode node = path.get(i);
+            int plyZero = i - 1;
+            String marker = (node == currentNode) ? "[" + node.san + "]" : node.san;
+            if (plyZero % 2 == 0) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append((plyZero / 2) + 1).append(". ").append(marker);
+            } else {
+                sb.append(' ').append(marker);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void refreshBranchComboBox() {
+        if (mode != Mode.ANALYSIS) return;
+        updatingBranchCombo = true;
+        try {
+            branchChoices.clear();
+            branchComboBox.removeAllItems();
+
+            // Show all variations starting from currentNode (or from currentNode.parent if currentNode has no children)
+            GameNode forkOrigin = !currentNode.children.isEmpty()
+                ? currentNode
+                : (currentNode.parent != null ? currentNode.parent : currentNode);
+
+            if (forkOrigin.children.isEmpty()) {
+                branchComboBox.addItem("Mainline (no sub-branches yet)");
+                branchChoices.add(currentNode);
+                branchComboBox.setSelectedIndex(0);
+                branchComboBox.setEnabled(false);
+                return;
+            }
+
+            branchComboBox.setEnabled(true);
+            int selectedIdx = 0;
+            int plyZero = forkOrigin.ply;
+            String movePrefix = ((plyZero / 2) + 1) + (plyZero % 2 == 0 ? ". " : "... ");
+
+            for (int i = 0; i < forkOrigin.children.size(); i++) {
+                GameNode child = forkOrigin.children.get(i);
+                String label = (i == 0 ? "Main: " : "Var " + i + ": ") + movePrefix + child.san;
+                branchChoices.add(child);
+                branchComboBox.addItem(label);
+                if (child == currentNode || isAncestorOf(child, currentNode)) {
+                    selectedIdx = i;
+                }
+            }
+            branchComboBox.setSelectedIndex(selectedIdx);
+        } finally {
+            updatingBranchCombo = false;
+        }
+    }
+
+    private boolean isAncestorOf(GameNode ancestor, GameNode node) {
+        GameNode walk = node;
+        while (walk != null) {
+            if (walk == ancestor) return true;
+            walk = walk.parent;
+        }
+        return false;
+    }
+
     private void updateReplayControls() {
         if (mode != Mode.ANALYSIS) return;
 
-        int total = liveBoard.getTotalMoves();
-        // Add 1 before dividing by 2 so ply 1 maps to full move 1, ply 2 to move 1, and ply 3 to move 2.
+        int total = getActiveBranchTotalPlies();
         int fullMove = (viewPly + 1) / 2;
         String stageText;
         if (viewPly == 0) {
@@ -621,13 +1030,14 @@ public class ChessPanel extends JPanel {
         } else if (isViewingHistory()) {
             stageText = "Reviewing Move " + fullMove + " (" + viewPly + " / " + total + " plies)";
         } else {
-            stageText = "Live Move " + fullMove + " (" + total + " / " + total + " plies)";
+            stageText = "Branch End Move " + fullMove + " (" + total + " / " + total + " plies)";
         }
 
+        ChessBoard activeRefBoard = (mode == Mode.ANALYSIS) ? activeBranchBoard : liveBoard;
         String nowResult = displayedBoard.getLiveBoardResultToken();
         String base = "Now: " + nowResult + " | " + stageText;
-        if (liveBoard.hasUploadedPgnResult()) {
-            plyIndicatorLabel.setText("PGN: " + liveBoard.getUploadedPgnResult() + " | " + base);
+        if (activeRefBoard.hasUploadedPgnResult()) {
+            plyIndicatorLabel.setText("PGN: " + activeRefBoard.getUploadedPgnResult() + " | " + base);
         } else {
             plyIndicatorLabel.setText(base);
         }
@@ -639,13 +1049,8 @@ public class ChessPanel extends JPanel {
         playToggleButton.setEnabled(total > 0);
     }
 
-    /**
-     * Prompts the current player to claim a draw when threefold repetition or the 50-move rule applies.
-     */
     private void checkClaimableDraws() {
         int currentCount = liveBoard.getCurrentPositionCount();
-        // Avoid nagging on every single subsequent move after a declined draw claim;
-        // wait until another full repetition cycle occurs.
         if (currentCount >= 3 && (!threefoldPromptDeclined || currentCount >= lastDeclinedThreefoldCount + 3)) {
             int choice = JOptionPane.showConfirmDialog(
                 this,
@@ -663,7 +1068,6 @@ public class ChessPanel extends JPanel {
         }
 
         int currentClock = liveBoard.getHalfMoveClock();
-        // Wait for another 100 half-moves if the player declined a 50-move draw offer.
         if (currentClock >= 100 && (!fiftyMovePromptDeclined || currentClock >= lastDeclinedFiftyMoveClock + 100)) {
             int choice = JOptionPane.showConfirmDialog(
                 this,
@@ -681,9 +1085,6 @@ public class ChessPanel extends JPanel {
         }
     }
 
-    /**
-     * Records a draw on the live board, updates the UI, and offers New Game or Exit options.
-     */
     private void finishAsDraw(String reason) {
         liveBoard.claimDraw(reason);
         viewPly = liveBoard.getTotalMoves();
@@ -708,9 +1109,6 @@ public class ChessPanel extends JPanel {
         else if (choice == 1) returnToLauncher.run();
     }
 
-    /**
-     * Displays a game-over summary dialog once when a live game ends by checkmate, stalemate, resignation, or draw.
-     */
     private void checkGameOverDialogIfNeeded() {
         if (!gameOver || gameOverPromptShown) return;
         gameOverPromptShown = true;
@@ -728,9 +1126,6 @@ public class ChessPanel extends JPanel {
         else if (choice == 1) returnToLauncher.run();
     }
 
-    /**
-     * Returns the legal move targeting the given row and column, or null if none matches.
-     */
     private Move findMatchingMove(int targetRow, int targetCol) {
         for (Move m : currentLegalMoves) {
             if (m.sameDestination(targetRow, targetCol)) return m;
@@ -738,9 +1133,6 @@ public class ChessPanel extends JPanel {
         return null;
     }
 
-    /**
-     * Asks the player to choose a promotion piece when a pawn move reaches the final rank.
-     */
     private Move promptPromotionIfNeeded(Move m) {
         if (m.promotionType == null) return m;
 
@@ -766,41 +1158,31 @@ public class ChessPanel extends JPanel {
         return new Move(m.fromRow, m.fromCol, m.toRow, m.toCol, false, false, selectedType);
     }
 
-    /**
-     * Clears the currently selected square and its legal move destinations.
-     */
     private void clearSelection() {
         selectedRow = -1;
         selectedCol = -1;
         currentLegalMoves = Collections.emptyList();
     }
 
-    /**
-     * Formats an uploaded PGN result prefix for Analysis Mode status messages.
-     */
     private String formatUploadedResultPrefix() {
-        if (mode != Mode.ANALYSIS || !liveBoard.hasUploadedPgnResult()) return "";
-        return "PGN Result: " + liveBoard.getUploadedPgnResult() + " | ";
+        if (mode != Mode.ANALYSIS || !activeBranchBoard.hasUploadedPgnResult()) return "";
+        return "PGN Result: " + activeBranchBoard.getUploadedPgnResult() + " | ";
     }
 
-    /**
-     * Builds the trailing result and FIDE score portion of the status bar text.
-     */
     private String buildStatusSuffix() {
+        ChessBoard scoreBoard = (mode == Mode.ANALYSIS) ? activeBranchBoard : liveBoard;
         return "Live Result: " + displayedBoard.getLiveBoardResultToken()
-            + " | Score (W-B): " + liveBoard.getFormattedFideScore();
+            + " | Score (W-B): " + scoreBoard.getFormattedFideScore();
     }
 
-    /**
-     * Synchronizes the status bar label and internal game-over state with the board.
-     */
     public void refreshStatus() {
         String status = displayedBoard.getGameStatus();
         if (mode == Mode.ANALYSIS) {
             String pgnPrefix = formatUploadedResultPrefix();
+            int totalPlies = getActiveBranchTotalPlies();
             if (isViewingHistory()) {
-                statusLabel.setText(pgnPrefix + "History View (" + viewPly + "/"
-                    + liveBoard.getTotalMoves() + ") - " + status + " | " + buildStatusSuffix());
+                statusLabel.setText(pgnPrefix + "Branch View (" + viewPly + "/"
+                    + totalPlies + ") - " + status + " | " + buildStatusSuffix());
             } else {
                 statusLabel.setText(pgnPrefix + status + " | " + buildStatusSuffix());
             }
@@ -818,18 +1200,16 @@ public class ChessPanel extends JPanel {
             || liveBoard.getGameStatus().startsWith("Draw by ");
 
         gameOver = actualBoardEnd;
-        // Allow a new game-over dialog only if the board is no longer at an end state
-        // (for example, after resetting or branching into a playable position).
         if (!actualBoardEnd) gameOverPromptShown = false;
     }
 
-    /**
-     * Resets the board, move history, selection, and status back to a fresh game.
-     */
     public void resetGame() {
         stopAutoPlay();
         liveBoard.setupBoard();
-        displayedBoard = liveBoard;
+        analysisRoot = new GameNode(null, null, null, 0);
+        currentNode = analysisRoot;
+        activeBranchBoard = new ChessBoard();
+        displayedBoard = (mode == Mode.ANALYSIS) ? activeBranchBoard : liveBoard;
         viewPly = 0;
         gameOver = false;
         gameOverPromptShown = false;
@@ -841,16 +1221,10 @@ public class ChessPanel extends JPanel {
         repaint();
     }
 
-    /**
-     * Renders the 8x8 chessboard, selection highlight, legal move dots, and Unicode pieces.
-     */
     private class BoardCanvas extends JPanel {
 
         private static final long serialVersionUID = 1L;
 
-        /**
-         * Creates the board canvas and attaches mouse click handling for square selection and moves.
-         */
         BoardCanvas() {
             setBackground(new Color(45, 45, 48));
             setPreferredSize(new Dimension(DEFAULT_TILE_SIZE * ChessBoard.SIZE, DEFAULT_TILE_SIZE * ChessBoard.SIZE));
@@ -864,7 +1238,6 @@ public class ChessPanel extends JPanel {
                     int viewRow = (e.getY() - metrics.offsetY) / metrics.tileSize;
                     if (!displayedBoard.inBounds(viewRow, viewCol)) return;
 
-                    // Mirror both row and column when flipped so Black's perspective is rotated 180 degrees.
                     int row = boardFlipped ? (ChessBoard.SIZE - 1 - viewRow) : viewRow;
                     int col = boardFlipped ? (ChessBoard.SIZE - 1 - viewCol) : viewCol;
                     handleSquareClick(row, col);
@@ -872,13 +1245,9 @@ public class ChessPanel extends JPanel {
             });
         }
 
-        /**
-         * Computes a centered square board size and top-left offset that fits within the panel.
-         */
         private BoardMetrics computeBoardMetrics() {
             int availableW = Math.max(1, getWidth());
             int availableH = Math.max(1, getHeight());
-            // Use the smaller dimension so tiles stay square even when the panel is wider or taller.
             int boardSpan = Math.min(availableW, availableH);
             int tileSize = Math.max(MIN_TILE_SIZE, boardSpan / ChessBoard.SIZE);
             int totalBoardSize = tileSize * ChessBoard.SIZE;
@@ -887,11 +1256,6 @@ public class ChessPanel extends JPanel {
             return new BoardMetrics(tileSize, offsetX, offsetY);
         }
 
-        /**
-         * Paints the squares, selected highlight, legal move indicators, and chess pieces.
-         *
-         * @param g graphics context provided by Swing
-         */
         @Override
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
@@ -904,7 +1268,6 @@ public class ChessPanel extends JPanel {
             int ox = metrics.offsetX;
             int oy = metrics.offsetY;
 
-            // Use a green board palette in Analysis Mode to distinguish review from live play.
             Color lightSquare = (mode == Mode.ANALYSIS)
                 ? new Color(238, 238, 210)
                 : new Color(240, 217, 181);
@@ -954,7 +1317,6 @@ public class ChessPanel extends JPanel {
                     int x = ox + vc * tileSize + (tileSize - fm.stringWidth(sym)) / 2;
                     int y = oy + vr * tileSize + ((tileSize - fm.getHeight()) / 2) + fm.getAscent();
 
-                    // Add a subtle dark offset shadow on white pieces so they stay legible on light squares.
                     if (p.isWhite) {
                         g2.setColor(new Color(30, 30, 30, 180));
                         g2.drawString(sym, x + 1, y + 1);
@@ -967,10 +1329,6 @@ public class ChessPanel extends JPanel {
             }
         }
 
-        /**
-         * Stores computed pixel metrics for drawing the board centered inside the canvas.
-         */
         private record BoardMetrics(int tileSize, int offsetX, int offsetY) { }
     }
 }
-
