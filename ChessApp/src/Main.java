@@ -123,7 +123,8 @@ public class Main {
     /**
      * Builds the launcher menu screen used to enter Game Mode, Analysis Mode, or toggle full screen.
      */
-    private static JPanel createLauncherScreen(
+    @SuppressWarnings("unused")
+	private static JPanel createLauncherScreen(
             JFrame frame,
             CardLayout cardLayout,
             JPanel rootPanel,
@@ -208,7 +209,8 @@ public class Main {
     /**
      * Builds the Game Mode screen containing the board, status header, and gameplay controls.
      */
-    private static JPanel createGameModeScreen(
+    @SuppressWarnings( "unused")
+	private static JPanel createGameModeScreen(
             ChessPanel gamePanel,
             JLabel statusLabel,
             JButton fullScreenButton,
@@ -223,6 +225,10 @@ public class Main {
         JButton proposeDrawButton = new JButton("Propose Draw");
         proposeDrawButton.addActionListener(e -> gamePanel.proposeDraw());
 
+        JButton resignButton = new JButton("Resign");
+        resignButton.setToolTipText("Resign the current game");
+        resignButton.addActionListener(e -> gamePanel.resignGame());
+
         JButton newGameButton = new JButton("New Game");
         newGameButton.addActionListener(e -> gamePanel.resetGame());
 
@@ -236,6 +242,7 @@ public class Main {
         JPanel bottomBar = new JPanel(new FlowLayout(FlowLayout.CENTER));
         bottomBar.add(flipButton);
         bottomBar.add(proposeDrawButton);
+        bottomBar.add(resignButton);
         bottomBar.add(newGameButton);
         bottomBar.add(exportPgnButton);
         bottomBar.add(fullScreenButton);
@@ -250,7 +257,8 @@ public class Main {
     /**
      * Builds the Analysis Mode screen containing the replayable board and navigation bar.
      */
-    private static JPanel createAnalysisModeScreen(
+    @SuppressWarnings("unused")
+	private static JPanel createAnalysisModeScreen(
             ChessPanel analysisPanel,
             JLabel statusLabel,
             JButton fullScreenButton,

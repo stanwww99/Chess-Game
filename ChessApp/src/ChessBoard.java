@@ -43,6 +43,8 @@ public class ChessBoard {
 
     private boolean drawClaimed = false;
     private String drawReason = "";
+    private boolean resigned = false;
+    private boolean whiteResigned = false;
     private String forcedResultToken = "";
     private String uploadedPgnResult = "";
 
@@ -61,6 +63,7 @@ public class ChessBoard {
                        int halfMoveClock, Map<String, Integer> positionCounts,
                        List<String> moveHistory, List<Move> playedMoves,
                        boolean drawClaimed, String drawReason,
+                       boolean resigned, boolean whiteResigned,
                        String forcedResultToken, String uploadedPgnResult) {
         for (int r = 0; r < SIZE; r++) {
             for (int c = 0; c < SIZE; c++) {
@@ -76,6 +79,8 @@ public class ChessBoard {
         this.playedMoves = new ArrayList<>(playedMoves);
         this.drawClaimed = drawClaimed;
         this.drawReason = drawReason;
+        this.resigned = resigned;
+        this.whiteResigned = whiteResigned;
         this.forcedResultToken = forcedResultToken;
         this.uploadedPgnResult = uploadedPgnResult;
     }
@@ -89,7 +94,8 @@ public class ChessBoard {
         return new ChessBoard(
             grid, whiteToMove, enPassantRow, enPassantCol,
             halfMoveClock, positionCounts, moveHistory, playedMoves,
-            drawClaimed, drawReason, forcedResultToken, uploadedPgnResult
+            drawClaimed, drawReason, resigned, whiteResigned,
+            forcedResultToken, uploadedPgnResult
         );
     }
 
@@ -104,6 +110,8 @@ public class ChessBoard {
         halfMoveClock = 0;
         drawClaimed = false;
         drawReason = "";
+        resigned = false;
+        whiteResigned = false;
         forcedResultToken = "";
         uploadedPgnResult = "";
         positionCounts = new HashMap<>();
@@ -277,6 +285,12 @@ public class ChessBoard {
         if (drawClaimed) {
             return "1/2-1/2";
         }
+        if (resigned) {
+            return whiteResigned ? "0-1" : "1-0";
+        }
+        if ("1-0".equals(forcedResultToken) || "0-1".equals(forcedResultToken)) {
+            return forcedResultToken;
+        }
         boolean sideToMove = whiteToMove;
         boolean inCheck = isKingInCheck(sideToMove);
         boolean hasMoves = hasAnyLegalMove(sideToMove);
@@ -295,19 +309,8 @@ public class ChessBoard {
      * @return "1-0", "0-1", "1/2-1/2", or "*"
      */
     public String getLiveBoardResultToken() {
-        if (drawClaimed) {
-            return "1/2-1/2";
-        }
-        boolean sideToMove = whiteToMove;
-        boolean inCheck = isKingInCheck(sideToMove);
-        boolean hasMoves = hasAnyLegalMove(sideToMove);
-        if (!hasMoves && inCheck) {
-            return sideToMove ? "0-1" : "1-0";
-        }
-        if (!hasMoves || isInsufficientMaterial()) {
-            return "1/2-1/2";
-        }
-        return "*";
+        String resultToken = getPgnResultToken();
+        return resultToken.isEmpty() ? "*" : resultToken;
     }
 
     /**
@@ -1194,6 +1197,27 @@ public class ChessBoard {
     }
 
     /**
+     * Records a resignation by the given side, ending the game in favor of the opponent.
+     *
+     * @param resigningWhite true if White resigns, false if Black resigns
+     */
+    public void resign(boolean resigningWhite) {
+        if (drawClaimed || resigned) return;
+        this.resigned = true;
+        this.whiteResigned = resigningWhite;
+        this.forcedResultToken = resigningWhite ? "0-1" : "1-0";
+    }
+
+    /**
+     * Returns whether the game ended by resignation.
+     *
+     * @return true if either side has resigned
+     */
+    public boolean isResigned() {
+        return resigned;
+    }
+
+    /**
      * Returns a human-readable summary of the current game or turn state.
      *
      * @return current status string for display
@@ -1201,6 +1225,11 @@ public class ChessBoard {
     public String getGameStatus() {
         if (drawClaimed) {
             return "Draw by " + drawReason + ".";
+        }
+        if (resigned) {
+            return (whiteResigned ? "White" : "Black") + " resigns. "
+                + (whiteResigned ? "Black" : "White") + " wins ("
+                + (whiteResigned ? "0-1" : "1-0") + ").";
         }
         if ("1-0".equals(forcedResultToken)) {
             return "White wins (1-0).";
@@ -1274,4 +1303,4 @@ public class ChessBoard {
         return false;
     }
 }
-```[cite: 40]
+

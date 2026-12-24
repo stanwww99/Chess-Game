@@ -506,6 +506,53 @@ public class ChessPanel extends JPanel {
     }
 
     /**
+     * Confirms and processes a resignation by the side whose turn it is in Game Mode.
+     */
+    public void resignGame() {
+        if (mode != Mode.GAME || gameOver || liveBoard.isResigned()) return;
+        stopAutoPlay();
+        clearSelection();
+        repaint();
+
+        boolean resigningWhite = liveBoard.whiteToMove;
+        String resigningSide = resigningWhite ? "White" : "Black";
+        String winnerSide = resigningWhite ? "Black" : "White";
+
+        int choice = JOptionPane.showConfirmDialog(
+            this,
+            resigningSide + ", are you sure you want to resign?\n" + winnerSide + " will win the game.",
+            "Confirm Resignation",
+            JOptionPane.YES_NO_OPTION,
+            JOptionPane.WARNING_MESSAGE
+        );
+
+        if (choice != JOptionPane.YES_OPTION) return;
+
+        liveBoard.resign(resigningWhite);
+        viewPly = liveBoard.getTotalMoves();
+        displayedBoard = liveBoard;
+        gameOver = true;
+        gameOverPromptShown = true;
+
+        updateMoveHistoryView();
+        refreshStatus();
+        updateReplayControls();
+        repaint();
+
+        String message = resigningSide + " resigned. " + winnerSide + " wins!\nFIDE Score (White - Black): "
+            + liveBoard.getFormattedFideScore();
+        Object[] options = {"New Game", "Exit"};
+        int afterChoice = JOptionPane.showOptionDialog(
+            this, message, "Game Over - Resignation",
+            JOptionPane.DEFAULT_OPTION, JOptionPane.INFORMATION_MESSAGE,
+            null, options, options[0]
+        );
+
+        if (afterChoice == 0) onNewGame.run();
+        else if (afterChoice == 1) returnToLauncher.run();
+    }
+
+    /**
      * Processes a board square click to execute a selected legal move or select a friendly piece.
      */
     private void handleSquareClick(int row, int col) {
@@ -662,7 +709,7 @@ public class ChessPanel extends JPanel {
     }
 
     /**
-     * Displays a game-over summary dialog once when a live game ends by checkmate, stalemate, or draw.
+     * Displays a game-over summary dialog once when a live game ends by checkmate, stalemate, resignation, or draw.
      */
     private void checkGameOverDialogIfNeeded() {
         if (!gameOver || gameOverPromptShown) return;
@@ -767,6 +814,7 @@ public class ChessPanel extends JPanel {
         boolean actualBoardEnd = (!hasMoves && inCheck)
             || !hasMoves
             || liveBoard.isInsufficientMaterial()
+            || liveBoard.isResigned()
             || liveBoard.getGameStatus().startsWith("Draw by ");
 
         gameOver = actualBoardEnd;
@@ -925,4 +973,4 @@ public class ChessPanel extends JPanel {
         private record BoardMetrics(int tileSize, int offsetX, int offsetY) { }
     }
 }
-```[cite: 41]
+
