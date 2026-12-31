@@ -15,11 +15,13 @@ import java.util.Collections;
 import java.util.List;
 
 /**
+ * Date: Dec 23 2026
+ * 
  * Swing UI panel for an independent chess mode, supporting either live gameplay
  * or move-by-move analysis, multi-branch variation trees, and PGN import/export.
  *
  * @author Stanley Weng
- * @date Dec 23 2026
+ *
  */
 public class ChessPanel extends JPanel {
 

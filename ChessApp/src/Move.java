@@ -1,8 +1,10 @@
 /**
- * This class represents a move from a starting square to a destination square, including flags for special FIDE rules.
+ * Description: This class represents a move from a starting square to a destination square, including flags for special FIDE rules.
  * Keeping move details and special flags together makes it clean to pass candidate moves between rule checks and the GUI.
- * @author Stanley Weng
+ * 
  * Date: Dec 21 2026
+ * 
+ * @author Stanley Weng
  */
 public class Move {
 

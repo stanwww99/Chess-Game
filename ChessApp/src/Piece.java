@@ -1,8 +1,11 @@
 /**
+ * Date: Dec 21 2026
+ * 
  * This class models a single chess piece on the board, storing its type, side, and movement flag.
  * Tracking whether a piece has moved is essential for FIDE castling rights and knowing when a pawn can still make its initial two-square advance.
+ * 
  * @author Stanley Weng
- * Date: Dec 21 2026
+ *
  */
 public class Piece {
 

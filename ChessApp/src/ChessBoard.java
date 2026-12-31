@@ -7,22 +7,54 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
+ * Date: Dec 21 2026
+ *
  * Core rules and game-state engine for an 8x8 FIDE-style chess game.
  *
- * Kept separate from the Swing UI so move legality, check and checkmate detection,
- * draw conditions, PGN parsing and export, and ply replay can be tested and maintained
- * independently.
+ * <p>This class is intentionally decoupled from the Swing UI so move legality, check and
+ * checkmate detection, draw conditions, PGN parsing and export, and ply replay can be
+ * tested, cloned, and maintained independently of rendering or user-input logic.</p>
+ *
+ * <h2>PGN Export Format</h2>
+ * <p>When exported via {@link #toPgnDocument(String, String, String, String, String)},
+ * this class outputs standard Portable Game Notation (PGN) containing the Seven Tag Roster
+ * (STR) followed by a blank line and line-wrapped Standard Algebraic Notation (SAN) movetext:</p>
+ * <pre>{@code
+ * [Event "Event Name"]
+ * [Site "Location"]
+ * [Date "YYYY.MM.DD"]
+ * [Round "-"]
+ * [White "White Player"]
+ * [Black "Black Player"]
+ * [Result "1-0 | 0-1 | 1/2-1/2 | *"]
+ *
+ * 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ... *
+ * }</pre>
+ * <ul>
+ *   <li><strong>Tag Pairs:</strong> All tag values are sanitized to printable ASCII with
+ *       quotes and backslashes escaped so header syntax remains valid. Dates are normalized
+ *       to {@code YYYY.MM.DD} or {@code ????.??.??} when missing or malformed.</li>
+ *   <li><strong>Movetext Wrapping:</strong> Tokens are wrapped before exceeding
+ *       {@link #PGN_LINE_LIMIT} (80 characters per line) to stay compliant with the PGN spec.</li>
+ *   <li><strong>Termination Marker:</strong> Ends with {@code 1-0}, {@code 0-1},
+ *       {@code 1/2-1/2}, or {@code *} when the game is still in progress.</li>
+ * </ul>
  *
  * @author Stanley Weng
- * @date Dec 21 2026
  */
 public class ChessBoard {
 
+    /** Number of rows and columns on a standard chessboard (8x8). */
     public static final int SIZE = 8;
+
+    /** Maximum character width per line in exported PGN movetext per the PGN specification. */
     private static final int PGN_LINE_LIMIT = 80;
 
     /**
-     * Summarizes the outcome of loading a PGN string into the board state.
+     * Immutable summary returned after loading a PGN string into the board state.
+     *
+     * <p>Using a Java {@code record} keeps this return payload concise and prevents callers
+     * from mutating parse results after {@link #loadPgnMoves(String)} completes.</p>
      *
      * @param loadedPlies number of valid half-moves applied before finishing or stopping
      * @param stoppedEarly true if parsing halted early due to an unrecognized move token
@@ -30,22 +62,55 @@ public class ChessBoard {
      */
     public record PgnLoadResult(int loadedPlies, boolean stoppedEarly, String invalidToken) { }
 
+    /** Two-dimensional piece grid where row 0 is rank 8 (Black) and row 7 is rank 1 (White). */
     private Piece[][] grid = new Piece[SIZE][SIZE];
+
+    /** True when it is White's turn to move; false when it is Black's turn. */
     public boolean whiteToMove = true;
 
+    /** Target row for a legal en passant capture on the current turn, or -1 if unavailable. */
     private int enPassantRow = -1;
+
+    /** Target column for a legal en passant capture on the current turn, or -1 if unavailable. */
     private int enPassantCol = -1;
+
+    /** Counts half-moves since the last pawn move or capture for the 50-move draw rule. */
     private int halfMoveClock = 0;
 
+    /**
+     * Maps normalized position keys to occurrence counts for threefold repetition detection.
+     *
+     * <p>Stored as a hash map for O(1) lookups and updates each time a move is played.</p>
+     */
     private Map<String, Integer> positionCounts = new HashMap<>();
+
+    /** Ordered list of recorded moves formatted in Standard Algebraic Notation (SAN). */
     private List<String> moveHistory = new ArrayList<>();
+
+    /**
+     * Ordered list of executed {@link Move} objects used for exact ply replay and branching.
+     *
+     * <p>Kept alongside {@link #moveHistory} so replays and variation branches never have to
+     * re-parse SAN strings back into coordinates.</p>
+     */
     private List<Move> playedMoves = new ArrayList<>();
 
+    /** True once a draw has been claimed, agreed to, or loaded from a drawn PGN result. */
     private boolean drawClaimed = false;
+
+    /** Human-readable explanation describing why the game was declared a draw. */
     private String drawReason = "";
+
+    /** True once either player has resigned the game. */
     private boolean resigned = false;
+
+    /** True if White resigned; false if Black resigned (only meaningful when {@link #resigned} is true). */
     private boolean whiteResigned = false;
+
+    /** Explicit result token ("1-0" or "0-1") from resignation or an uploaded PGN file. */
     private String forcedResultToken = "";
+
+    /** Result header or trailing termination token extracted from the most recently loaded PGN. */
     private String uploadedPgnResult = "";
 
     /**
@@ -56,8 +121,26 @@ public class ChessBoard {
     }
 
     /**
-     * Private deep-copy constructor used to clone board state during move search and
-     * legality checks without mutating the live position.
+     * Private deep-copy constructor used to clone board state during move search, SAN formatting,
+     * and legality checks without mutating the live position.
+     *
+     * <p>Every mutable field (piece objects, maps, and lists) is copied so speculative simulations
+     * cannot leak side effects back into the active game.</p>
+     *
+     * @param grid 8x8 piece grid to deep-copy onto the cloned board
+     * @param whiteToMove true if White moves next on the cloned board, false for Black
+     * @param epRow target row for a legal en passant capture, or -1 if unavailable
+     * @param epCol target column for a legal en passant capture, or -1 if unavailable
+     * @param halfMoveClock number of half-moves since the last pawn move or capture
+     * @param positionCounts map of position keys to occurrence counts for repetition tracking
+     * @param moveHistory ordered list of recorded SAN move notations
+     * @param playedMoves ordered list of executed moves based on Move objects
+     * @param drawClaimed true if the game has ended in a draw
+     * @param drawReason explanation for why the game was drawn
+     * @param resigned true if either side has resigned
+     * @param whiteResigned true if White resigned, false if Black resigned
+     * @param forcedResultToken forced result token ("1-0" or "0-1") from resignation or PGN
+     * @param uploadedPgnResult result token parsed from an uploaded PGN, or empty if none
      */
     private ChessBoard(Piece[][] grid, boolean whiteToMove, int epRow, int epCol,
                        int halfMoveClock, Map<String, Integer> positionCounts,
@@ -132,11 +215,16 @@ public class ChessBoard {
             grid[7][c] = new Piece(backRank[c], true);
         }
 
+        // Record the initial position immediately so a threefold repetition back to the start is tracked.
         recordCurrentPosition();
     }
 
     /**
      * Truncates future moves after the given ply and plays the next move to start a new variation branch.
+     *
+     * <p>Replaying from the starting position rather than slicing lists in place prevents stale
+     * {@code hasMoved} flags, leftover en passant targets, and inflated repetition counts from
+     * the discarded continuation.</p>
      *
      * @param plyCount the half-move index from which the game should branch
      * @param nextMove the legal move that starts the new continuation
@@ -146,8 +234,6 @@ public class ChessBoard {
         List<Move> prefix = new ArrayList<>(playedMoves.subList(0, clamped));
         String savedUploadedResult = this.uploadedPgnResult;
 
-        // Replaying from the start rather than slicing lists in place prevents stale hasMoved flags,
-        // old en passant squares, and inflated repetition counts from the discarded moves.
         setupBoard();
         this.uploadedPgnResult = savedUploadedResult;
         for (Move m : prefix) {
@@ -176,6 +262,9 @@ public class ChessBoard {
 
     /**
      * Builds a temporary board representing the position immediately after the given number of half-moves.
+     *
+     * <p>Replaying moves forward guarantees that clocks, castling rights, and en passant state
+     * match the exact historical position rather than attempting fragile undo logic.</p>
      *
      * @param plyCount target number of half-moves to replay from the start
      * @return a board positioned at the requested ply
@@ -231,7 +320,11 @@ public class ChessBoard {
     }
 
     /**
-     * Appends a PGN token while wrapping lines before they exceed the PGN line length limit.
+     * Appends a PGN token while wrapping lines before they exceed {@link #PGN_LINE_LIMIT}.
+     *
+     * @param sb accumulator holding the formatted PGN movetext
+     * @param lineLength single-element array tracking the current line width across calls
+     * @param token next SAN move number, move, or result token to append
      */
     private void appendWrappedToken(StringBuilder sb, int[] lineLength, String token) {
         if (token == null || token.isEmpty()) {
@@ -278,6 +371,9 @@ public class ChessBoard {
 
     /**
      * Returns the PGN result token when the board has reached a decisive or drawn end state.
+     *
+     * <p>Explicit terminal states (claimed draw, resignation, forced PGN outcome) are checked
+     * before board-position rules so user or file outcomes always take precedence.</p>
      *
      * @return "1-0", "0-1", "1/2-1/2", or an empty string if still undecided
      */
@@ -347,7 +443,10 @@ public class ChessBoard {
     }
 
     /**
-     * Formats a single player's FIDE point total without trailing unnecessary decimals.
+     * Formats a single player's FIDE point total without unnecessary trailing decimals.
+     *
+     * @param points numeric score (0.0, 0.5, or 1.0)
+     * @return "1", "0.5", or "0"
      */
     private String formatFidePoints(double points) {
         if (Math.abs(points - 1.0) < 1e-6) return "1";
@@ -356,14 +455,14 @@ public class ChessBoard {
     }
 
     /**
-     * Generates a complete PGN document with Seven Tag Roster headers and move text.
+     * Generates a complete PGN document with Seven Tag Roster headers and wrapped movetext.
      *
      * @param event event name tag value
      * @param site site name tag value
      * @param date game date in YYYY.MM.DD format
      * @param white White player name tag value
      * @param black Black player name tag value
-     * @return full PGN document string
+     * @return full PGN document string following the format documented in the class header
      */
     public String toPgnDocument(String event, String site, String date, String white, String black) {
         String resultToken = getPgnResultToken();
@@ -383,6 +482,13 @@ public class ChessBoard {
 
     /**
      * Sanitizes a PGN tag value to printable ASCII and escapes quotes and backslashes.
+     *
+     * <p>Restricting tag text prevents control characters, newlines, or unescaped quotes from
+     * breaking PGN header bracket syntax when reopened in external chess tools.</p>
+     *
+     * @param value raw tag value provided by the caller
+     * @param fallback default string used when {@code value} is null, blank, or strips to empty
+     * @return safe printable ASCII PGN tag value
      */
     private String escapePgnTag(String value, String fallback) {
         if (value == null || value.trim().isEmpty()) {
@@ -391,8 +497,6 @@ public class ChessBoard {
         StringBuilder ascii = new StringBuilder(value.length());
         for (int i = 0; i < value.length(); i++) {
             char ch = value.charAt(i);
-            // Restrict tags to printable ASCII and escape quotes/backslashes so malformed
-            // characters cannot break the PGN header bracket syntax.
             if (ch == '\\' || ch == '"') {
                 ascii.append('\\').append(ch);
             } else if (ch >= 32 && ch <= 126) {
@@ -404,7 +508,10 @@ public class ChessBoard {
     }
 
     /**
-     * Normalizes a PGN date string into YYYY.MM.DD or falls back to question marks.
+     * Normalizes a PGN date string into {@code YYYY.MM.DD} or falls back to {@code ????.??.??}.
+     *
+     * @param date raw date string (hyphens and slashes are converted to periods)
+     * @return PGN-compliant date string
      */
     private String sanitizePgnDate(String date) {
         if (date == null || date.isBlank()) {
@@ -418,7 +525,15 @@ public class ChessBoard {
     }
 
     /**
-     * Removes brace comments, semicolon comments, and parenthesized variations from PGN movetext.
+     * Removes brace comments ({@code {...}}), semicolon line comments, and parenthesized
+     * variations ({@code (...)}) from PGN movetext.
+     *
+     * <p>A single-pass state machine with parenthesis nesting depth is used instead of regex
+     * so nested sub-variations inside sidelines cannot close an outer variation early and leak
+     * alternate moves into the mainline.</p>
+     *
+     * @param input raw PGN movetext after tag headers have been removed
+     * @return movetext containing only mainline tokens and termination markers
      */
     private String stripCommentsAndVariations(String input) {
         StringBuilder out = new StringBuilder(input.length());
@@ -451,8 +566,6 @@ public class ChessBoard {
                 inBraceComment = true;
                 continue;
             }
-            // Track parenthesis nesting so sub-variations inside an alternate line
-            // do not close the outer variation early and leak sideline moves into the mainline.
             if (ch == '(') {
                 parenDepth++;
                 if (parenDepth == 1) out.append(' ');
@@ -468,7 +581,11 @@ public class ChessBoard {
     }
 
     /**
-     * Extracts the game result from the Result header tag or the trailing movetext token.
+     * Extracts the game result from the {@code [Result "..."]} header tag or the trailing movetext token.
+     *
+     * @param normalizedText full PGN text with normalized line endings
+     * @param cleanedMovetext movetext with tags, comments, and variations already removed
+     * @return "1-0", "0-1", "1/2-1/2", "*", or an empty string if no result token is present
      */
     private String extractPgnResult(String normalizedText, String cleanedMovetext) {
         Matcher matcher = Pattern
@@ -497,7 +614,7 @@ public class ChessBoard {
      * Parses a PGN string, applies legal SAN moves from the starting position, and records result metadata.
      *
      * @param pgnText raw PGN content containing tags, comments, or move text
-     * @return a PgnLoadResult reporting loaded plies and any unrecognized token
+     * @return a {@link PgnLoadResult} reporting loaded plies and any unrecognized token
      */
     public PgnLoadResult loadPgnMoves(String pgnText) {
         setupBoard();
@@ -559,6 +676,9 @@ public class ChessBoard {
 
     /**
      * Standardizes SAN move strings by stripping check/mate symbols, annotations, and castling variants.
+     *
+     * @param san raw SAN move token
+     * @return normalized token ready for exact comparison
      */
     private String normalizeSan(String san) {
         String trimmed = san.trim()
@@ -575,7 +695,13 @@ public class ChessBoard {
     }
 
     /**
-     * Finds the legal move for the side to move whose SAN matches the given string.
+     * Finds the legal move for the side to move whose generated SAN matches the given string.
+     *
+     * <p>Matching against generated SAN rather than hand-parsing source/destination coordinates
+     * keeps legality, promotion, and disambiguation rules in a single source of truth.</p>
+     *
+     * @param san move token to match
+     * @return the matching legal {@link Move}, or null if no legal move matches
      */
     private Move findLegalMoveForSan(String san) {
         String normalized = normalizeSan(san);
@@ -590,8 +716,6 @@ public class ChessBoard {
             }
         }
 
-        // Match against generated SAN rather than hand-parsing tokens so legality, promotion,
-        // and disambiguation rules stay in one place.
         for (Move candidate : candidates) {
             String candidateSan = normalizeSan(formatMoveNotation(candidate));
             if (candidateSan.equals(normalized)) {
@@ -603,6 +727,10 @@ public class ChessBoard {
 
     /**
      * Converts 0-based board coordinates into algebraic square notation such as "e4".
+     *
+     * @param r row index (0 = rank 8, 7 = rank 1)
+     * @param c column index (0 = file a, 7 = file h)
+     * @return two-character algebraic coordinate
      */
     private String toSquareName(int r, int c) {
         char file = (char) ('a' + c);
@@ -612,6 +740,9 @@ public class ChessBoard {
 
     /**
      * Formats a candidate move in Standard Algebraic Notation, including disambiguation and check suffixes.
+     *
+     * @param m legal move to format
+     * @return SAN string representing the move from the current position
      */
     private String formatMoveNotation(Move m) {
         Piece moving = grid[m.fromRow][m.fromCol];
@@ -642,7 +773,7 @@ public class ChessBoard {
             }
         }
 
-        // Evaluate the resulting board state to append '+' for check or '#' for checkmate.
+        // Simulate the move on a copy to determine whether '+' (check) or '#' (checkmate) applies.
         ChessBoard after = this.copy();
         after.applyMoveInternal(m);
         after.whiteToMove = !moving.isWhite;
@@ -658,6 +789,13 @@ public class ChessBoard {
 
     /**
      * Builds file, rank, or file-and-rank disambiguation when multiple identical pieces can reach the same square.
+     *
+     * <p>Follows standard SAN rules: prefer the departure file first, use the rank if files match,
+     * and output both coordinates only when neither alone uniquely identifies the moving piece.</p>
+     *
+     * @param targetMove the move being formatted
+     * @param moving the piece performing {@code targetMove}
+     * @return minimal disambiguation string, or empty string if the move is unambiguous
      */
     private String buildDisambiguation(Move targetMove, Piece moving) {
         List<Move> ambiguousSources = new ArrayList<>();
@@ -685,8 +823,6 @@ public class ChessBoard {
             if (other.fromRow == targetMove.fromRow) sameRankExists = true;
         }
 
-        // SAN disambiguation prefers the departure file first, uses the rank when files match,
-        // and includes both coordinates only when neither alone uniquely identifies the piece.
         char fromFile = (char) ('a' + targetMove.fromCol);
         int fromRank = SIZE - targetMove.fromRow;
         if (!sameFileExists) return String.valueOf(fromFile);
@@ -696,6 +832,9 @@ public class ChessBoard {
 
     /**
      * Maps a piece type enum to its standard English SAN piece letter.
+     *
+     * @param type piece type to convert
+     * @return uppercase SAN character ('K', 'Q', 'R', 'B', 'N', or 'P')
      */
     private char pieceLetter(Piece.Type type) {
         return switch (type) {
@@ -734,6 +873,9 @@ public class ChessBoard {
     /**
      * Computes all legal moves for the piece at the given square, filtering out moves that leave its king in check.
      *
+     * <p>Simulating each pseudo-legal move on a deep copy keeps pin detection and check evasion
+     * exact without needing error-prone special cases for discovered checks.</p>
+     *
      * @param r starting row index of the piece
      * @param c starting column index of the piece
      * @return list of legal moves for the piece
@@ -743,8 +885,6 @@ public class ChessBoard {
         Piece p = getPiece(r, c);
         if (p == null || p.isWhite != whiteToMove) return legal;
 
-        // Filter pseudo-legal moves by simulating each on a copy so pinned pieces cannot
-        // expose their king and moves out of check must resolve the threat.
         for (Move m : getPseudoLegalMoves(r, c, p)) {
             ChessBoard next = this.copy();
             next.applyMoveInternal(m);
@@ -820,7 +960,17 @@ public class ChessBoard {
     }
 
     /**
-     * Checks geometric attack coverage from a piece at a given square to a target square.
+     * Checks geometric attack coverage from a piece at {@code (r, c)} to {@code (tr, tc)}.
+     *
+     * <p>Separated from {@link #getPseudoLegalMoves} to avoid infinite recursion during castling
+     * safety checks and to make attack testing faster with zero list allocations.</p>
+     *
+     * @param r attacker row index
+     * @param c attacker column index
+     * @param p attacking piece
+     * @param tr target row index
+     * @param tc target column index
+     * @return true if {@code p} attacks {@code (tr, tc)}
      */
     private boolean attacksSquare(int r, int c, Piece p, int tr, int tc) {
         return switch (p.type) {
@@ -845,6 +995,13 @@ public class ChessBoard {
 
     /**
      * Traces sliding rays in each direction until reaching the target square or a blocking piece.
+     *
+     * @param r starting row index
+     * @param c starting column index
+     * @param tr target row index
+     * @param tc target column index
+     * @param dirs array of {@code {deltaRow, deltaCol}} unit direction vectors
+     * @return true if any unobstructed ray hits {@code (tr, tc)}
      */
     private boolean rayAttacks(int r, int c, int tr, int tc, int[][] dirs) {
         for (int[] d : dirs) {
@@ -863,6 +1020,11 @@ public class ChessBoard {
 
     /**
      * Generates pseudo-legal moves for a piece before checking whether its own king would be left in check.
+     *
+     * @param r starting row index
+     * @param c starting column index
+     * @param p piece being moved
+     * @return list of candidate moves obeying movement geometry
      */
     private List<Move> getPseudoLegalMoves(int r, int c, Piece p) {
         List<Move> moves = new ArrayList<>();
@@ -888,6 +1050,11 @@ public class ChessBoard {
 
     /**
      * Adds single pushes, double initial pushes, diagonal captures, en passant, and promotions for a pawn.
+     *
+     * @param r pawn row index
+     * @param c pawn column index
+     * @param p pawn piece instance
+     * @param moves output list receiving generated moves
      */
     private void addPawnMoves(int r, int c, Piece p, List<Move> moves) {
         int dir = p.isWhite ? -1 : 1;
@@ -917,6 +1084,13 @@ public class ChessBoard {
 
     /**
      * Expands a pawn destination into four promotion choices when it reaches the back rank.
+     *
+     * @param r starting row index
+     * @param c starting column index
+     * @param tr destination row index
+     * @param tc destination column index
+     * @param promoRow back rank row index for this pawn's color
+     * @param moves output list receiving generated moves
      */
     private void addPawnForwardOrPromo(int r, int c, int tr, int tc, int promoRow, List<Move> moves) {
         if (tr == promoRow) {
@@ -931,7 +1105,13 @@ public class ChessBoard {
     }
 
     /**
-     * Adds single-step moves (such as for knights and kings) to empty squares or enemy captures.
+     * Adds single-step moves (for knights and kings) to empty squares or enemy captures.
+     *
+     * @param r starting row index
+     * @param c starting column index
+     * @param p piece being moved
+     * @param moves output list receiving generated moves
+     * @param offsets array of {@code {deltaRow, deltaCol}} jumps
      */
     private void addStepMoves(int r, int c, Piece p, List<Move> moves, int[][] offsets) {
         for (int[] off : offsets) {
@@ -947,6 +1127,12 @@ public class ChessBoard {
 
     /**
      * Adds sliding moves along unobstructed rays for rooks, bishops, and queens.
+     *
+     * @param r starting row index
+     * @param c starting column index
+     * @param p piece being moved
+     * @param moves output list receiving generated moves
+     * @param dirs array of {@code {deltaRow, deltaCol}} unit direction vectors
      */
     private void addSlidingMoves(int r, int c, Piece p, List<Move> moves, int[][] dirs) {
         for (int[] d : dirs) {
@@ -970,6 +1156,11 @@ public class ChessBoard {
 
     /**
      * Adds king-side and queen-side castling moves when FIDE castling conditions are met.
+     *
+     * @param r king row index
+     * @param c king column index
+     * @param king king piece instance
+     * @param moves output list receiving legal castling moves
      */
     private void addCastlingMoves(int r, int c, Piece king, List<Move> moves) {
         if (king.hasMoved || c != 4) return;
@@ -1031,6 +1222,11 @@ public class ChessBoard {
 
     /**
      * Mutates the board grid, en passant target, castling rook, and promotion piece for a move.
+     *
+     * <p>Kept separate from {@link #makeMove(Move)} so speculative legality checks and SAN check
+     * formatting can apply a move without touching move history, clocks, or repetition counts.</p>
+     *
+     * @param m move to apply directly to the grid
      */
     private void applyMoveInternal(Move m) {
         Piece moving = grid[m.fromRow][m.fromCol];
@@ -1084,6 +1280,8 @@ public class ChessBoard {
 
     /**
      * Checks whether the side to move currently has a legal en passant capture available.
+     *
+     * @return true if at least one legal en passant capture exists on this turn
      */
     private boolean hasLegalEnPassantCapture() {
         if (enPassantRow == -1 || enPassantCol == -1) return false;
@@ -1102,6 +1300,12 @@ public class ChessBoard {
 
     /**
      * Builds a FEN-like position key incorporating piece placement, turn, castling rights, and en passant.
+     *
+     * <p>Under FIDE threefold repetition rules, en passant availability only distinguishes two
+     * positions when a legal en passant capture can actually be executed, not merely after any
+     * double pawn push.</p>
+     *
+     * @return unique string key representing the position state for repetition tracking
      */
     private String buildPositionKey() {
         StringBuilder sb = new StringBuilder();
@@ -1130,8 +1334,6 @@ public class ChessBoard {
         sb.append(canCastle(0, 4, 7) ? "k" : "");
         sb.append(canCastle(0, 4, 0) ? "q" : "");
 
-        // Under FIDE repetition rules, en passant availability only counts as a distinguishing
-        // right if a legal en passant capture can actually be executed in that position.
         if (hasLegalEnPassantCapture()) {
             sb.append(' ').append(enPassantRow).append(',').append(enPassantCol);
         } else {
@@ -1142,6 +1344,11 @@ public class ChessBoard {
 
     /**
      * Checks whether the king and rook on the given row have both remained unmoved.
+     *
+     * @param row home rank index (0 for Black, 7 for White)
+     * @param kingCol starting column index of the king
+     * @param rookCol starting column index of the rook
+     * @return true if both pieces exist and neither has moved
      */
     private boolean canCastle(int row, int kingCol, int rookCol) {
         Piece king = grid[row][kingCol];
@@ -1258,6 +1465,9 @@ public class ChessBoard {
     /**
      * Checks whether neither side has enough remaining material to force checkmate.
      *
+     * <p>Conservative check covering K vs. K, K+minor vs. K, and K+B vs. K+B with same-color
+     * bishops; opposite-color bishops and pawns/rooks/queens are treated as sufficient material.</p>
+     *
      * @return true if the position is a dead draw by insufficient material
      */
     public boolean isInsufficientMaterial() {
@@ -1303,4 +1513,3 @@ public class ChessBoard {
         return false;
     }
 }
-

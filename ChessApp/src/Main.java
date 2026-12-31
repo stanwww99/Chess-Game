@@ -4,19 +4,30 @@ import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 
 /**
- * Entry-point class that provides a launcher screen and separate, independent
+ * Date: Dec 21 2026
+ * 
+ * Description: Entry-point class that provides a launcher screen and separate, independent
  * screens for Game Mode and Analysis Mode. Returning to the menu preserves each
  * mode's own board state independently.
  *
  * @author Stanley Weng
- * @date Dec 21 2026
+ * 
  */
 public class Main {
 
+	/** CardLayout key identifying the main launcher menu screen. */
     private static final String CARD_LAUNCHER = "launcher";
+
+    /** CardLayout key identifying the live gameplay screen. */
     private static final String CARD_GAME = "game";
+
+    /** CardLayout key identifying the move-replay and variation-tree analysis screen. */
     private static final String CARD_ANALYSIS = "analysis";
+
+    /** Initial windowed size used before maximizing or entering full-screen mode. */
     private static final Dimension DEFAULT_WINDOW_SIZE = new Dimension(1140, 760);
+
+    /** Minimum allowed frame dimensions to keep controls usable when resized. */
     private static final Dimension MIN_WINDOW_SIZE = new Dimension(640, 480);
 
     /**
