@@ -1,1 +1,1 @@
-tagSearchIndex = [{"l":"Constant Field Values","h":"","k":"18","u":"constant-values.html"},{"l":"PGN Export Format","h":"class ChessBoard","k":"16","u":"ChessBoard.html#pgn-export-format-heading"}];updateSearchResults();
+tagSearchIndex = [{"l":"Constant Field Values","h":"","k":"18","u":"constant-values.html"},{"l":"PGN Export Format","h":"class ChessGameApp.ChessBoard","k":"16","u":"ChessGameApp/ChessBoard.html#pgn-export-format-heading"},{"l":"Serialized Form","h":"","k":"18","u":"serialized-form.html"}];updateSearchResults();
